@@ -33,6 +33,7 @@
 - 建/改模板、改工坊卡内容。
 - 让助理检索学员**自建**模板的模型工具（**已定：放在侧栏形态落地之后**；v1 只能引用工坊标准源，学员自己的模板仍由面板手动插入）。
 - 任何代发：`send`、`interject`、`cast` 一律不用（`cast` 会绕过学员的发送键）。
+- **插件代存《协作约定》**：v1 不做。约定由**学员自己保存**（放到他自己的模板或工作区），插件不落库、不跨会话代管，也不在助理侧维护第二份副本——避免出现「谁是权威」的第二事实源。
 
 ## 2. 扩展现有标签页，还是另做
 
@@ -129,7 +130,8 @@
 **预设本身**（与现有四个 superagent 预设同一套契约与唯一编辑来源）：
 
 - `src/superagent/presets.patch.yml` 增加一行 `@deepseek-ai/dsh-agent-preset`：`id: superagent-assistant`、name「superagent 团队助理」、description（只引导、不可写、只服务一名成员）、`order` 取现有序号之后的空位、`plugins` 复用现有只读组合并去掉外发；
-- 新增 `src/superagent/prompts/assistant.md`（角色、四步职责、硬边界），复用 `prompts/common.md`；
+- 新增 `src/superagent/prompts/assistant.md`（角色、四步职责、硬边界），复用 `prompts/common.md`；**persona 正文以属主已批的 v6 为准**（随 a2a-net 预设单交付）；
+- 该 persona 不含「插件代存《协作约定》」：v1 由**学员自己保存**约定，插件不提供存储与恢复入口；
 - `pnpm build:presets` 生成 `cordis.patch.yml`（**不直接编辑生成物**），`pnpm verify:presets` 防漂移，必要时 `pnpm verify:presets-runtime <dsh-cli-package.json>`；
 - 预设变更只对**新建会话**生效，既有会话保留创建时的修订——不能声称即时换用。
 
