@@ -93,7 +93,7 @@ export async function scoreDelivery(body: DeliveryRequest): Promise<DeliveryResu
       code: object(value) && typeof value.code === 'string' ? value.code : response.ok ? 'unconfirmed' : 'http:' + String(response.status),
       message: object(value) && typeof value.error === 'string' ? value.error : 'unconfirmed' }
     const row = readDeliveryRow(value.deliverable)
-    if (!row || !isOwnerScore(row.scoredBy) || row.deliverableId !== body.id || row.ownerScore !== body.score || (row.ownerReason ?? '') !== (body.reason ?? '') || (row.feedback ?? '') !== (body.feedback ?? '')) {
+    if (!row || (!isOwnerScore(row.scoredBy) && value.duplicate !== true) || row.deliverableId !== body.id || row.ownerScore !== body.score || (row.ownerReason ?? '') !== (body.reason ?? '') || (row.feedback ?? '') !== (body.feedback ?? '')) {
       return { ok: false, code: 'unconfirmed', message: 'unconfirmed' }
     }
     return { ok: true, row, duplicate: value.duplicate === true }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { loadDeliverySnapshot, scoreDelivery, createDeliveryLoader } from '../src/client/delivery-api.ts'
 import { DeliveryOperations, sendDeliveryScore } from '../src/client/delivery-action.ts'
-import type { DeliveryRecord, DeliveryRequest, DeliveryResult } from '../src/client/delivery-experience.ts'
+import { deliveryExperience, type DeliveryRecord, type DeliveryRequest, type DeliveryResult } from '../src/client/delivery-experience.ts'
 const base = '/__dsh_a2a/superagent'
 const row: DeliveryRecord = { deliverableId: 'd', ticketIds: ['d'], memberSession: 's', team: 'canvas/team', at: '2026-01-01T00:00:00Z', window: { start: '2026-01-01T00:00:00Z', end: '2026-01-01T00:01:00Z' }, result: 'Synthetic delivery', to: 'Owner', rework: 0 }
 const request: DeliveryRequest = { teamId: '', id: 'd', score: 4, reason: 'Synthetic reason', feedback: 'Synthetic feedback' }
@@ -47,15 +47,19 @@ test('404, 503, network errors and unreadable or incomplete ledgers never become
 })
 test('POST sends only the route fields and validates duplicate receipts; 200 business failure stays failure', async t => {
   const bodies: Record<string, unknown>[] = []
-  let denied = false
+  let denied = false, legacy = false
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
     assert.equal(String(url), base + '/deliverables'); assert.equal(init?.method, 'POST')
     const body = JSON.parse(String(init.body)); bodies.push(body)
-    return denied ? json({ ok: false, code: 'storage', error: 'unconfirmed' }) : json({ ok: true, duplicate: true, deliverable: scored(body) })
+    return denied ? json({ ok: false, code: 'storage', error: 'unconfirmed' }) : json({ ok: true, duplicate: true, deliverable: { ...scored(body), ...(legacy ? { scoredBy: undefined } : {}) } })
   })
   const result = await scoreDelivery(request)
   assert.equal(result.ok && result.duplicate, true)
   assert.deepEqual(bodies[0], request); assert.equal('key' in bodies[0]!, false); assert.equal('ref' in bodies[0]!, false)
+  legacy = true
+  const old = await scoreDelivery(request)
+  assert.equal(old.ok && old.duplicate, true, 'a duplicate of an existing unattributed score is still a successful receipt')
+  if (old.ok) assert.equal(deliveryExperience([old.row]), 50, 'successful duplicate does not invent score attribution')
   denied = true; assert.equal((await scoreDelivery(request)).ok, false)
 })
 test('gate failures preserve status/code and never claim success', async t => {
