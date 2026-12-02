@@ -34,7 +34,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { extractFeatures } from './event-features.ts'
 import type { ObservationFeatures, ToolOutcomeProbe } from './event-features.ts'
 import { contentDigest } from './interventions.ts'
-import { encodePointEvent, graduationEvent, replayPoints } from './points.ts'
+import { encodePointEvent, graduatesOnPass, replayPoints } from './points.ts'
 import type { TemplateStore } from './store.ts'
 import { objectParameters, registerWhenToolsReady, withOutput } from './tool-registry.ts'
 
@@ -782,11 +782,6 @@ function parseVerdict(origin: string | null): { verdict: Verdict; ref: string } 
 
 type VerdictResult = { ok: true; id: string; round: number | null; verdict: Verdict; ref: string; duplicate: boolean } | { ok: false; code: 'not-found' | 'bad-request' | 'conflict'; error: string }
 
-/** A verdict's point event carries the lesson id ahead of the verdict's own reference: streaks are the lesson's. */
-function verdictRef(lessonId: string, ref: string): string {
-  return `lesson:${lessonId} ${ref}`
-}
-
 /**
  * The owner attaches an external verdict to a lesson (B3b, owner 2026-11-21). Only recorded: it never closes, reopens or
  * misses a round, and the session has no tool to write one (the verdict comes from someone other than the session being
@@ -809,32 +804,22 @@ export function attachVerdict(store: TemplateStore, templateId: string, verdict:
     if (idempotencyKey !== undefined) {
       const seen = history.find(event => event.idempotencyKey === idempotencyKey)
       // Same key, same body: replay the first result and write nothing. Same key, different body: a conflict (409), nothing written.
-      if (seen !== undefined && seen.kind === verdict && seen.ref === verdictRef(templateId, text)) return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: true }
+      if (seen !== undefined && seen.kind === verdict && seen.ref === text) return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: true }
       if (seen !== undefined) return { ok: false, code: 'conflict', error: `idempotency key ${idempotencyKey} was already used for a different verdict` }
     }
     const seq = store.lessons.record({ session_id: cue.session_id, kind: 'round-verdict', template_id: templateId, turn: null, origin: `${verdict}:${text}`, origin_ref: round === undefined ? null : String(round.seq), content_sha256: null })
     const auditRef = `verdict:${String(seq)}` + (operator === undefined ? '' : `;by=${oneLineText(operator)}`)
-    // The event's reference carries the lesson id ahead of the verdict's own reference: three passes in
-    // a row and graduation are the lesson's, judged from the events that name it when the score is read.
-    store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent(verdict, verdictRef(templateId, text), idempotencyKey ?? `verdict-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
+    store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent(verdict, text, idempotencyKey ?? `verdict-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
+    // Graduation is this lesson's, not the session's: its own events so far plus the pass just recorded. Once.
+    if (verdict === 'pass') {
+      const mine = replayPoints(store.lessons.pointEvents(cue.session_id, templateId)).events
+      const now = new Date().toISOString()
+      if (graduatesOnPass(mine, now)) {
+        store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent('graduate', templateId, `graduate-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
+      }
+    }
     return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: false }
   })
-}
-
-/**
- * §5.17, deferred graduation: record what each of the session's lessons has now earned. A lesson graduates
- * when its last three owner verdicts are passes and fourteen quiet days — no fail, no recurrence — have
- * passed since the third; judged here, when the score is read, not on the day of the pass. The event is
- * keyed by the lesson, so a lesson graduates once however many reads race; the verdict rows are untouched.
- * Runs in the caller's transaction when there is one.
- */
-export function settleGraduations(store: TemplateStore, sessionId: string, now = new Date().toISOString()): void {
-  for (const lesson of lessonsOf(store, sessionId)) {
-    const history = replayPoints(store.lessons.pointEvents(sessionId, lesson.id)).events
-    const earned = graduationEvent(lesson.id, history, now)
-    if (earned === null) continue
-    store.lessons.record({ session_id: sessionId, kind: 'point-event', template_id: lesson.id, turn: null, origin: encodePointEvent('graduate', earned.ref, earned.idempotencyKey), origin_ref: `settle:${lesson.id}`, content_sha256: null })
-  }
 }
 
 /** Similarity of two lesson texts: Dice coefficient over character bigrams, ignoring whitespace and punctuation. */

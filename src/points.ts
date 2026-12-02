@@ -83,8 +83,6 @@ export function decodePointEvent(origin: string | null, at: string): PointEvent 
 /**
  * Replay point events into a score. An idempotency key counts once, whichever row came first; the
  * others are left out of the total and of the list, so a double click or a retried request is invisible.
- * The total is held between the bounds after every event, not only at the end: points given up while a
- * lesson sat at a bound are not handed back when the next event moves the other way.
  */
 export function replayPoints(rows: ReadonlyArray<{ readonly origin: string | null; readonly at: string }>): Points {
   const seen = new Set<string>()
@@ -95,6 +93,8 @@ export function replayPoints(rows: ReadonlyArray<{ readonly origin: string | nul
     if (event === null || seen.has(event.idempotencyKey)) continue
     seen.add(event.idempotencyKey)
     events.push(event)
+    // Held between the bounds after every event, not once at the end: a session at 100 that earns more
+    // starts its next deduction from 100, and one at 0 starts its next gain from 0.
     total = clampPoints(total + event.delta)
   }
   return { total, events }
@@ -104,37 +104,24 @@ export function replayPoints(rows: ReadonlyArray<{ readonly origin: string | nul
 export function clampPoints(total: number): number {
   if (!Number.isFinite(total)) return POINTS_START
   return Math.max(POINTS_MIN, Math.min(POINTS_MAX, Math.trunc(total)))
+}
+
 /**
- * Whether the lesson graduates now (§5.17, deferred): the last `GRADUATE_PASS_STREAK` verdicts the
- * owner gave it are passes, the last of them is at least `GRADUATE_WINDOW_MS` old, and no fail and no
- * recurrence came after it. Judged when the session's score is read, not when the pass is recorded: on
- * the day the third pass lands it is not fourteen days quiet yet. `history` is this lesson's own point
- * events, oldest first; a lesson that already graduated does not again.
+ * Whether the pass just recorded graduates the lesson: `GRADUATE_PASS_STREAK` owner passes in a row
+ * (no fail between them), and no recurrence within `GRADUATE_WINDOW_MS` before it. `history` is the
+ * session's point events before this one, oldest first.
  */
-export function graduatesNow(history: ReadonlyArray<PointEvent>, now: string): boolean {
+export function graduatesOnPass(history: ReadonlyArray<PointEvent>, now: string): boolean {
   if (hasGraduated(history)) return false
-  const last = history[history.length - 1]
-  if (last === undefined || last.kind !== 'pass' || Date.parse(now) - Date.parse(last.at) < GRADUATE_WINDOW_MS) return false
-  // Walk back over the owner's passes; a fail or a recurrence since the streak began breaks it.
-  let streak = 0
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    const kind = history[i]!.kind
-    if (kind === 'pass') { streak += 1; if (streak === GRADUATE_PASS_STREAK) return true } else return false
-  }
-  return false
+  const recent = history.slice(-GRADUATE_PASS_STREAK)
+  const streak = recent.length === GRADUATE_PASS_STREAK && recent.every(event => event.kind === 'pass')
+  if (!streak) return false
+  const nowMs = Date.parse(now)
+  const since = nowMs - GRADUATE_WINDOW_MS
+  return !history.some(event => event.kind === 'recurrence' && Date.parse(event.at) > since)
 }
 
 /** Whether the lesson already graduated: it does so once. */
 export function hasGraduated(history: ReadonlyArray<PointEvent>): boolean {
   return history.some(event => event.kind === 'graduate')
-}
-
-/**
- * The graduation a lesson earns now, as the point event to record for it, or null when it earns none.
- * The event names the lesson (`ref`) and is keyed by it, so a lesson graduates once whatever read
- * notices it first.
- */
-export function graduationEvent(lessonId: string, history: ReadonlyArray<PointEvent>, now: string): PointEvent | null {
-  if (!graduatesNow(history, now)) return null
-  return { kind: 'graduate', delta: POINT_RULES.graduate, at: now, ref: lessonId, idempotencyKey: `graduate-${lessonId}` }
 }
