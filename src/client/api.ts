@@ -359,8 +359,14 @@ export async function getServerVersion(): Promise<ServerVersionWire | null> {
 }
 
 /** B3b: the owner attaches an external verdict (pass or fail, with a link) to the lesson's latest round. */
-export function attachLessonVerdict(templateId: string, verdict: 'pass' | 'fail', ref: string): Promise<TemplateActionResult> {
-  return mutate('POST', `/lessons/${encodeURIComponent(templateId)}/verdict`, { verdict, ref })
+export async function attachLessonVerdict(templateId: string, verdict: 'pass' | 'fail', ref: string, key?: string): Promise<TemplateActionResult> {
+  const result = await mutate('POST', `/lessons/${encodeURIComponent(templateId)}/verdict`, { verdict, ref, ...(key === undefined ? {} : { key }) })
+  if (!result.ok) return result
+  const value = result.value as { id?: unknown; verdict?: unknown; ref?: unknown } | null | undefined
+  if (!value || value.id !== templateId || value.verdict !== verdict || typeof value.ref !== 'string' || value.ref === '') {
+    return { ok: false, error: { code: 'unconfirmed', message: 'The verdict response could not be confirmed.' } }
+  }
+  return result
 }
 
 export function setLessonPinned(templateId: string, pinned: boolean): Promise<TemplateActionResult> {

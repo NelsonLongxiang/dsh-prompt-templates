@@ -43,7 +43,10 @@ import {
 } from './api.ts'
 import { PromptPanel } from './Panel.tsx'
 import { PanelButton } from './PanelButton.tsx'
-import { RsiDock, RsiRight } from './RsiBadge.tsx'
+import { RsiDock, RsiRight, type RsiBadgeFace } from './RsiBadge.tsx'
+import { LessonRecallTail, type LessonRecallFace } from './LessonRecallCard.tsx'
+import { RsiRefresh } from './lesson-verdict.ts'
+import { createLessonRecallLoader } from './lesson-recalls.ts'
 import { LessonKnot, type LessonKnotFace } from './LessonKnot.tsx'
 import { LessonRibbon, type LessonRibbonFace } from './LessonRibbon.tsx'
 import { RibbonBus } from './ribbon.ts'
@@ -226,11 +229,25 @@ export function apply(ctx: ClientContext): void {
     }),
   }, PanelButton))
 
+  const rsiRefresh = new RsiRefresh()
+  const scoreFace: RsiBadgeFace = {
+    subscribeScore: (sessionId, refresh) => rsiRefresh.subscribe(changed => { if (changed === sessionId) refresh() }),
+  }
+  const recallFace: LessonRecallFace = {
+    loadRecalls: createLessonRecallLoader(),
+    verdictConfirmed: sessionId => rsiRefresh.confirmed(sessionId),
+  }
+  ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+    name: 'conversation.chat.turnTail', id: 'prompt-templates-lesson-recall', order: 30, locale: NS,
+    inject: () => recallFace,
+  }, LessonRecallTail))
   ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
     name: 'conversation.input.right', id: 'prompt-templates-rsi-score', order: 11, locale: NS,
+    inject: () => scoreFace,
   }, RsiRight))
   ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
     name: 'conversation.input.dock', id: 'prompt-templates-rsi-score', order: 10, locale: NS,
+    inject: () => scoreFace,
   }, RsiDock))
 
   // The right-sidebar tab: a page type (opened by kind from the guide '+'
