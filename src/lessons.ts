@@ -34,6 +34,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { extractFeatures } from './event-features.ts'
 import type { ObservationFeatures, ToolOutcomeProbe } from './event-features.ts'
 import { contentDigest } from './interventions.ts'
+import { encodePointEvent } from './points.ts'
 import type { TemplateStore } from './store.ts'
 import { objectParameters, registerWhenToolsReady, withOutput } from './tool-registry.ts'
 
@@ -365,6 +366,11 @@ export class LessonStore {
       .all(sessionId, Math.max(1, Math.min(500, Math.trunc(limit)))) as unknown as LessonLogRow[]
   }
 
+  /** §5.17: the session's point events, oldest first. Every row of the kind, not only the last `limit` log rows: the score is replayed from all of them. */
+  pointEvents(sessionId: string): Array<{ origin: string | null; at: string }> {
+    return this.#db.prepare("SELECT origin, at FROM lesson_log WHERE session_id = ? AND kind = 'point-event' ORDER BY seq").all(sessionId) as Array<{ origin: string | null; at: string }>
+  }
+
   lastPromptTurn(sessionId: string): number | undefined {
     const row = this.#db.prepare("SELECT MAX(turn) AS turn FROM lesson_log WHERE session_id = ? AND kind = 'prompted'").get(sessionId) as { turn: number | null }
     return row.turn ?? undefined
@@ -456,8 +462,14 @@ export class LessonStore {
 
   /** Note one call that matched a lesson's cue: whether it failed, and whether the lesson had been recalled by then. */
   recordHit(sessionId: string, templateId: string, callId: string, turn: number | null, failed: boolean, afterRecall: boolean): void {
-    this.#db.prepare('INSERT INTO lesson_hits (session_id, template_id, call_id, turn, failed, after_recall, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(sessionId, templateId, callId, turn, failed ? 1 : 0, afterRecall ? 1 : 0, new Date().toISOString())
+    const at = new Date().toISOString()
+    const hit = this.#db.prepare('INSERT INTO lesson_hits (session_id, template_id, call_id, turn, failed, after_recall, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(sessionId, templateId, callId, turn, failed ? 1 : 0, afterRecall ? 1 : 0, at)
+    // §5.17: a failure in a lesson's situation after it was handed to the model is a recurrence, and costs 5.
+    // The event rides the hit's own row number, so one hit is one event — never twice.
+    if (failed && afterRecall) {
+      this.record({ session_id: sessionId, kind: 'point-event', template_id: templateId, turn, origin: encodePointEvent('recurrence', callId, `hit-${String(hit.lastInsertRowid)}`), origin_ref: `hit:${String(hit.lastInsertRowid)}`, content_sha256: null })
+    }
   }
 
   /**

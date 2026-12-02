@@ -209,6 +209,46 @@ export interface VerdictsWire {
   readonly latest: { readonly verdict: 'pass' | 'fail'; readonly ref: string } | null
 }
 
+/** §5.17: one point event of the session's RSI score. */
+export interface PointEventWire {
+  readonly kind: 'pass' | 'fail' | 'recurrence' | 'graduate' | 'improvement'
+  readonly delta: number
+  readonly at: string
+  readonly ref: string | null
+  readonly idempotencyKey: string
+}
+
+/** §5.17: the session's RSI score — the total held between 0 and 100, and the events it was replayed from. */
+export interface PointsWire {
+  readonly total: number
+  readonly events: readonly PointEventWire[]
+}
+
+const POINT_KINDS: readonly string[] = ['pass', 'fail', 'recurrence', 'graduate', 'improvement']
+
+/**
+ * Load the visible session's RSI score (§5.17). Null when the host predates points or cannot be reached: the
+ * caller shows "unavailable", never a made-up 50. Only well-formed events are kept; a malformed one is dropped.
+ */
+export async function loadPoints(sessionId: string): Promise<PointsWire | null> {
+  try {
+    const response = await fetch(`${BASE}/lessons?session_id=${encodeURIComponent(sessionId)}`, { cache: 'no-store' })
+    if (!response.ok) return null
+    const body = await response.json() as { points?: { total?: unknown; events?: unknown } }
+    const points = body.points
+    if (typeof points !== 'object' || points === null || typeof points.total !== 'number' || !Array.isArray(points.events)) return null
+    const events: PointEventWire[] = []
+    for (const item of points.events as Array<Record<string, unknown>>) {
+      if (typeof item !== 'object' || item === null || !POINT_KINDS.includes(String(item.kind))) continue
+      if (typeof item.delta !== 'number' || typeof item.at !== 'string' || typeof item.idempotencyKey !== 'string') continue
+      events.push({ kind: item.kind as PointEventWire['kind'], delta: item.delta, at: item.at, ref: typeof item.ref === 'string' ? item.ref : null, idempotencyKey: item.idempotencyKey })
+    }
+    return { total: points.total, events }
+  } catch {
+    return null
+  }
+}
+
 /** Matching calls and their failures, before a lesson's first recall and after it. */
 export interface RecurrenceWire {
   readonly before: { readonly hits: number; readonly fails: number }

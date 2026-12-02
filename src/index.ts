@@ -24,7 +24,7 @@
  *   POST   /plugins/dsh-prompt-templates/library/import             → { plan } (versioned pack; dry run unless apply: true)
  *   GET    /plugins/dsh-prompt-templates/interventions?session_id=&since=&source=&limit= → { items, schema } (read-only, v9)
  *   POST   /plugins/dsh-prompt-templates/interventions/manual       → { intervention } (the panel's insert/send/interject)
- *   GET    /plugins/dsh-prompt-templates/lessons?session_id=        → { items, log, schema } (read-only, v11; no lesson text)
+ *   GET    /plugins/dsh-prompt-templates/lessons?session_id=        → { items, points, log, schema } (read-only, v11; no lesson text; points = the session's RSI score, §5.17)
  *   PATCH  /plugins/dsh-prompt-templates/lessons/:template_id       { pinned } → { id, pinned } (the owner pins; phase 2)
  *   GET    /plugins/dsh-prompt-templates/version                    → { name, version, schema, loaded_at, features } (B5b; read-only)
  *   POST   /plugins/dsh-prompt-templates/lessons/:template_id/verdict { verdict, ref } → { id, round, verdict, ref } (B3b; owner only, never closes a round)
@@ -56,6 +56,7 @@ import { registerSelfCheck } from './self-check.ts'
 import { registerWorkshopSync } from './workshop-sync-host.ts'
 import { DEFAULT_WORKSHOP_SYNC, type WorkshopSyncConfig } from './workshop-sync.ts'
 import { BUILTIN_LESSON_TYPES, DEFAULT_LESSONS_CONFIG, attachVerdict, decideLessonType, lessonChurn, lessonsOf, openCardRound, pinLesson, registerLessons, type LessonsConfig } from './lessons.ts'
+import { replayPoints } from './points.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -402,7 +403,9 @@ async function handle(
         })
         const types = [...BUILTIN_LESSON_TYPES.map(t => ({ name: t.name, description: t.description, builtin: true, status: 'approved' })),
           ...store.lessons.types(sessionId).map(t => ({ name: t.name, description: t.description, builtin: false, status: t.status, proposed_at: t.proposed_at, decided_at: t.decided_at }))]
-        return json(res, 200, { schema: SCHEMA_VERSION, items, types, cards: store.lessons.cardStats(sessionId), log: store.lessons.log(sessionId, Number(url.searchParams.get('limit') ?? 100)) })
+        // §5.17: the session's RSI score, replayed from every point event (not only the log window below).
+        const points = replayPoints(store.lessons.pointEvents(sessionId))
+        return json(res, 200, { schema: SCHEMA_VERSION, items, types, cards: store.lessons.cardStats(sessionId), points, log: store.lessons.log(sessionId, Number(url.searchParams.get('limit') ?? 100)) })
       }
       // Phase 2: the owner pins a lesson; it is loaded at the session's next start, resume or compaction.
       const lessonId = rest[0]

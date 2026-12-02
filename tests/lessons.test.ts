@@ -19,6 +19,7 @@ import { contentDigest } from '../src/interventions.ts'
 import type { LessonsConfig, LessonState } from '../src/lessons.ts'
 import { lessonToolsMissing } from '../src/inject.ts'
 import { TemplateStore } from '../src/store.ts'
+import { encodePointEvent, replayPoints } from '../src/points.ts'
 
 const S = 'sess-1'
 const TYPES = ['收', '放', '找', '落', '验', '记', '续']
@@ -347,7 +348,7 @@ async function request(route: Route, url: string, method = 'GET', payload?: unkn
   })
 }
 
-async function withHost(config: Record<string, unknown>, fn: (ctx: Context, route: Route, tools: Map<string, Tool>) => Promise<void>): Promise<void> {
+async function withHost(config: Record<string, unknown>, fn: (ctx: Context, route: Route, tools: Map<string, Tool>, dir: string) => Promise<void>): Promise<void> {
   const dir = createTestDirectory('pt-lessons-host-')
   const ctx = new Context()
   const routes: Route[] = []
@@ -357,7 +358,7 @@ async function withHost(config: Record<string, unknown>, fn: (ctx: Context, rout
   const fiber = await ctx.plugin(host, { ...config, dbPath: join(dir, 'db.sqlite3') })
   try {
     assert.ok(routes[0])
-    await fn(ctx, routes[0], tools)
+    await fn(ctx, routes[0], tools, dir)
   } finally {
     await fiber.dispose()
     rmSync(dir, { recursive: true, force: true })
@@ -463,6 +464,71 @@ test('host (B3b, §5.16): the owner attaches an external verdict to any lesson, 
     const verdicts = (timeline?.entries ?? []).filter(e => e.kind === 'round-verdict')
     assert.deepEqual(verdicts.map(e => [e.outcome, e.evidence, e.type]), [['pass', 'PR #9 approved', '找'], ['fail', 'CI run 42 red', '找']])
   })
+})
+
+test('host (§5.17): GET /lessons carries the session\'s RSI score — 50 with no point events, and older verdicts are not scored retroactively', async () => {
+  await withHost({ lessons: { enabled: true } }, async (ctx, route, tools) => {
+    await result(ctx, 'c1', 'make test', true)
+    const written = await tools.get('lesson_write')?.execute({ text: '先看第一条报错，再决定要不要重跑。', type: '找' }, { agent: agentOf(S) })
+    const id = String(written?.['id'])
+    const empty = (await request(route, `${BASE}/lessons?session_id=${S}`)).body.points
+    assert.deepEqual(empty, { total: 50, events: [] }, 'a session starts at 50')
+    // A verdict recorded before points existed: it stays a verdict and earns nothing on its own.
+    assert.equal((await request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict: 'pass', ref: 'PR #1' })).status, 200)
+    assert.deepEqual((await request(route, `${BASE}/lessons?session_id=${S}`)).body.points, { total: 50, events: [] }, 'a round-verdict row is not a point event')
+  })
+})
+
+test('host (§5.17): point events are replayed from the whole log, not the log window; a replayed key counts once', async () => {
+  await withHost({ lessons: { enabled: true } }, async (ctx, route, _tools, dir) => {
+    await result(ctx, 'c1', 'make test', true)
+    // Point events older than the response's log window (limit=1) must still count. A second writer on the same
+    // database stands in for the write paths that append them (S2's verdict, S5's recurrence and graduation).
+    const writer = new TemplateStore(join(dir, 'db.sqlite3'))
+    try {
+      for (const [kind, key] of [['pass', 'k1'], ['fail', 'k2'], ['pass', 'k1']] as const) {
+        writer.lessons.record({ session_id: S, kind: 'point-event', template_id: null, turn: null, origin: encodePointEvent(kind, null, key), origin_ref: null, content_sha256: null })
+      }
+    } finally { writer.close() }
+    const body = (await request(route, `${BASE}/lessons?session_id=${S}&limit=1`)).body
+    assert.equal(body.log.length, 1, 'the log itself is still windowed')
+    // 50 + 3 (k1) − 5 (k2); the third row reuses k1 and is not counted again.
+    assert.deepEqual(body.points, { total: 48, events: [
+      { kind: 'pass', delta: 3, at: body.points.events[0].at, ref: null, idempotencyKey: 'k1' },
+      { kind: 'fail', delta: -5, at: body.points.events[1].at, ref: null, idempotencyKey: 'k2' },
+    ] }, 'the score reads every point event; the second k1 is not counted again')
+    const other = (await request(route, `${BASE}/lessons?session_id=sess-other`)).body.points
+    assert.deepEqual(other, { total: 50, events: [] }, 'another session sees none of them')
+  })
+})
+
+test('§5.17 S5 recurrence: a failed call in a lesson\'s situation after it was handed over costs 5, once per hit; a failure before, or a success, costs nothing', () => {
+  const w = world()
+  try {
+    w.call('make check')
+    const written = w.write('当评审测试改动时，先看测试数有没有突降。', '找')
+    const id = written.ok ? written.id : ''
+    // Before the lesson is handed to the model: a failure is counted as a hit (recurrence.before.fails) but is not a recurrence.
+    w.call('make check', fail)
+    assert.deepEqual(replayPoints(w.store.lessons.pointEvents(S)), { total: 50, events: [] }, 'a failure before hand-over is not a recurrence')
+    assert.equal(w.store.lessons.recurrence(id).before.fails, 1, 'the hit itself is still counted')
+    // Hand the lesson over (recall_count > 0), then fail in its situation again.
+    w.store.lessons.markRecalled(id, 2)
+    w.call('make check', fail)
+    const points = replayPoints(w.store.lessons.pointEvents(S))
+    assert.equal(points.total, 45)
+    assert.deepEqual(points.events.map(event => [event.kind, event.delta, event.ref]), [['recurrence', -5, 'call-3']], 'one event per failing hit after hand-over, keyed by the hit row')
+    assert.equal(w.store.lessons.recurrence(id).after.fails, 1)
+    // A success in the same situation is a hit but never a point event.
+    w.call('make check')
+    assert.equal(replayPoints(w.store.lessons.pointEvents(S)).total, 45)
+    assert.equal(w.store.lessons.recurrence(id).after.hits, 2)
+    // Two more failures: two more events, each its own key.
+    w.call('make check', fail)
+    w.call('make check', fail)
+    assert.equal(replayPoints(w.store.lessons.pointEvents(S)).total, 35)
+    assert.equal(replayPoints(w.store.lessons.pointEvents(S)).events.length, 3)
+  } finally { w.store.close() }
 })
 
 test('host (B5b): GET /version reports the loaded server version from the package manifest, the schema and the features', async () => {

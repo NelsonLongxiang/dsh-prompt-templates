@@ -1,0 +1,89 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { clampPoints, decodePointEvent, encodePointEvent, graduatesOnPass, hasGraduated, POINTS_START, POINT_RULES, replayPoints } from '../src/points.ts'
+
+const at = (minutes: number): string => new Date(Date.UTC(2026, 11, 2, 0, minutes)).toISOString()
+const row = (kind: 'pass' | 'fail' | 'recurrence' | 'graduate' | 'improvement', key: string, minutes = 0, ref: string | null = null): { origin: string; at: string } =>
+  ({ origin: encodePointEvent(kind, ref, key), at: at(minutes) })
+
+test("§5.17 the rules are the owner's table, and recording a wrong lesson is not itself a deduction", () => {
+  assert.deepEqual(POINT_RULES, { pass: 3, fail: -5, recurrence: -5, graduate: 10, improvement: 10 })
+  assert.equal(POINTS_START, 50)
+})
+
+test('§5.17 a session with no point events starts at 50', () => {
+  assert.deepEqual(replayPoints([]), { total: 50, events: [] })
+})
+
+test('§5.17 owner pass adds 3 and owner fail subtracts 5', () => {
+  const { total, events } = replayPoints([row('pass', 'k1'), row('fail', 'k2')])
+  assert.equal(total, 48)
+  assert.deepEqual(events.map(event => [event.kind, event.delta]), [['pass', 3], ['fail', -5]])
+})
+
+test('§5.17 the total is held between 0 and 100', () => {
+  assert.equal(replayPoints([row('fail', 'a'), row('fail', 'b'), row('fail', 'c'), row('fail', 'd'), row('fail', 'e'), row('fail', 'f'), row('fail', 'g'), row('fail', 'h'), row('fail', 'i'), row('fail', 'j'), row('fail', 'k')]).total, 0)
+  const many: Array<{ origin: string; at: string }> = []
+  for (let i = 0; i < 20; i += 1) many.push(row('improvement', `k${String(i)}`, i))
+  assert.equal(replayPoints(many).total, 100)
+  assert.equal(clampPoints(Number.NaN), 50)
+})
+
+test('§5.17 a replayed idempotency key counts once, whichever row came first', () => {
+  const { total, events } = replayPoints([row('pass', 'same'), row('fail', 'same', 1)])
+  assert.equal(total, 53)
+  assert.equal(events.length, 1)
+  assert.equal(events[0]?.kind, 'pass')
+})
+
+test('§5.17 rows of other kinds and malformed origins are not point events', () => {
+  assert.equal(decodePointEvent('pass:https://x', at(0)), null)
+  assert.equal(decodePointEvent('unknown::k', at(0)), null)
+  assert.equal(decodePointEvent(null, at(0)), null)
+  assert.deepEqual(replayPoints([{ origin: 'written', at: at(0) }, { origin: 'none:why', at: at(1) }]).events, [])
+})
+
+test('§5.17 the reference keeps its first line and round-trips; an empty one reads back null', () => {
+  const event = decodePointEvent(encodePointEvent('pass', 'review #12\nmore', 'k'), at(0))
+  assert.deepEqual(event, { kind: 'pass', delta: 3, at: at(0), ref: 'review #12', idempotencyKey: 'k' })
+  assert.equal(decodePointEvent(encodePointEvent('fail', null, 'k'), at(0))?.ref, null)
+})
+
+test('§5.17 an idempotency key outside the accepted shape is refused', () => {
+  assert.throws(() => encodePointEvent('pass', null, ''), /idempotency key/)
+  assert.throws(() => encodePointEvent('pass', null, 'has space'), /idempotency key/)
+  assert.throws(() => encodePointEvent('pass', null, 'hit:3'), /idempotency key/, 'the separator cannot be part of the key')
+  assert.throws(() => encodePointEvent('pass', null, 'x'.repeat(129)), /idempotency key/)
+})
+
+test('§5.17 graduation needs three owner passes in a row', () => {
+  const one = [{ ...decodePointEvent(encodePointEvent('pass', null, 'a'), at(0))! }]
+  const two = [...one, { ...decodePointEvent(encodePointEvent('pass', null, 'b'), at(1))! }]
+  assert.equal(graduatesOnPass(one, at(2)), false)
+  assert.equal(graduatesOnPass(two, at(2)), false)
+})
+
+test('§5.17 a fail between passes breaks the streak', () => {
+  const history = ['a', 'b', 'c', 'd'].map((key, i) => decodePointEvent(encodePointEvent(i === 2 ? 'fail' : 'pass', null, key), at(i))!)
+  assert.equal(graduatesOnPass(history, at(4)), false)
+})
+
+test('§5.17 a recurrence within 14 days before the third pass holds graduation back', () => {
+  const within = (['r', 'a', 'b'] as const).map((key, i) => decodePointEvent(encodePointEvent(key === 'r' ? 'recurrence' : 'pass', null, key), at(i))!)
+  within.push({ ...decodePointEvent(encodePointEvent('pass', null, 'c'), at(3))! })
+  assert.equal(graduatesOnPass(within, at(3)), false)
+})
+
+test('§5.17 a recurrence 14 days before the third pass no longer holds it back', () => {
+  const old = decodePointEvent(encodePointEvent('recurrence', null, 'r'), new Date(Date.parse(at(0)) - 14 * 24 * 60 * 60 * 1000 - 1000).toISOString())!
+  const history = [old, ...['a', 'b', 'c'].map((key, i) => decodePointEvent(encodePointEvent('pass', null, key), at(i))!)]
+  assert.equal(graduatesOnPass(history, at(2)), true)
+})
+
+test('§5.17 a lesson graduates once', () => {
+  const history = ['a', 'b', 'c'].map((key, i) => decodePointEvent(encodePointEvent('pass', null, key), at(i))!)
+  assert.equal(graduatesOnPass(history, at(2)), true)
+  const graduated = [...history, { ...decodePointEvent(encodePointEvent('graduate', null, 'g'), at(2))!, delta: POINT_RULES.graduate }]
+  assert.equal(hasGraduated(graduated), true)
+  assert.equal(graduatesOnPass([...graduated, { ...decodePointEvent(encodePointEvent('pass', null, 'd'), at(3))! }], at(3)), false)
+})
