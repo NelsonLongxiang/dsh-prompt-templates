@@ -43,6 +43,7 @@ import {
 } from './api.ts'
 import { PromptPanel } from './Panel.tsx'
 import { PanelButton } from './PanelButton.tsx'
+import { RsiDock, RsiRight } from './RsiBadge.tsx'
 import { LessonKnot, type LessonKnotFace } from './LessonKnot.tsx'
 import { LessonRibbon, type LessonRibbonFace } from './LessonRibbon.tsx'
 import { RibbonBus } from './ribbon.ts'
@@ -224,6 +225,13 @@ export function apply(ctx: ClientContext): void {
       attachSession: (sessionId: string) => { controller.setTargetSession(sessionId as SessionId) },
     }),
   }, PanelButton))
+
+  ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+    name: 'conversation.input.right', id: 'prompt-templates-rsi-score', order: 11, locale: NS,
+  }, RsiRight))
+  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+    name: 'conversation.input.dock', id: 'prompt-templates-rsi-score', order: 10, locale: NS,
+  }, RsiDock))
 
   // The right-sidebar tab: a page type (opened by kind from the guide '+'
   // picker) whose body lands in the session-scoped

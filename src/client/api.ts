@@ -236,7 +236,7 @@ export async function loadPoints(sessionId: string): Promise<PointsWire | null> 
     if (!response.ok) return null
     const body = await response.json() as { points?: { total?: unknown; events?: unknown } }
     const points = body.points
-    if (typeof points !== 'object' || points === null || typeof points.total !== 'number' || !Array.isArray(points.events)) return null
+    if (typeof points !== 'object' || points === null || typeof points.total !== 'number' || !Number.isFinite(points.total) || points.total < 0 || points.total > 100 || !Array.isArray(points.events)) return null
     const events: PointEventWire[] = []
     for (const item of points.events as Array<Record<string, unknown>>) {
       if (typeof item !== 'object' || item === null || !POINT_KINDS.includes(String(item.kind))) continue
