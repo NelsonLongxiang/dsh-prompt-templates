@@ -298,7 +298,7 @@ export function apply(ctx: Context, config: Config): void {
  * service then admits the unchanged request; only its browser-owner Peer passes, never an API Peer. A missing,
  * older or failing service fails closed (503): there is no unauthenticated fallback.
  */
-function requireBrowserOwner(req: { headers: Record<string, string | string[] | undefined> }, connection: () => unknown}): { ok: true; peer: { id: string } } | { ok: false; status: 401 | 403 | 503; code: 'owner-proof' | 'owner-auth-unavailable'; error: string } {
+function requireBrowserOwner(req: { headers: Record<string, string | string[] | undefined> }, connection: () => unknown): { ok: true; peer: { id: string } } | { ok: false; status: 401 | 403 | 503; code: 'owner-proof' | 'owner-auth-unavailable'; error: string } {
   const site = req.headers['sec-fetch-site']
   if (site !== 'same-origin' && site !== 'none') return { ok: false, status: 403, code: 'owner-proof', error: '此请求不是同源发起，未执行操作。' }
   try { return browserOwnerProof(connection(), req) } catch { return { ok: false, status: 503, code: 'owner-auth-unavailable', error: '当前 DSH 的浏览器主人鉴权服务不可用，未执行操作；请升级或恢复宿主鉴权服务后重试。' } }

@@ -374,7 +374,6 @@ export class LessonStore {
       ? this.#db.prepare("SELECT origin, at FROM lesson_log WHERE session_id = ? AND kind = 'point-event' ORDER BY seq").all(sessionId) as Array<{ origin: string | null; at: string }>
       : this.#db.prepare("SELECT origin, at FROM lesson_log WHERE session_id = ? AND template_id = ? AND kind = 'point-event' ORDER BY seq").all(sessionId, templateId) as Array<{ origin: string | null; at: string }>
   }
-  }
 
   lastPromptTurn(sessionId: string): number | undefined {
     const row = this.#db.prepare("SELECT MAX(turn) AS turn FROM lesson_log WHERE session_id = ? AND kind = 'prompted'").get(sessionId) as { turn: number | null }
