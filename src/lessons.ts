@@ -34,7 +34,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { extractFeatures } from './event-features.ts'
 import type { ObservationFeatures, ToolOutcomeProbe } from './event-features.ts'
 import { contentDigest } from './interventions.ts'
-import { encodePointEvent } from './points.ts'
+import { encodePointEvent, graduatesOnPass, replayPoints } from './points.ts'
 import type { TemplateStore } from './store.ts'
 import { objectParameters, registerWhenToolsReady, withOutput } from './tool-registry.ts'
 
@@ -355,10 +355,11 @@ export class LessonStore {
     this.#db.prepare('UPDATE lesson_cues SET last_recalled_turn = ?, recall_count = recall_count + 1 WHERE template_id = ?').run(turn, templateId)
   }
 
-  record(row: Omit<LessonLogRow, 'seq' | 'at'>): void {
+  /** Append one log row; returns its seq so a later row can point back at it. */
+  record(row: Omit<LessonLogRow, 'seq' | 'at'>): number {
     this.#db.prepare(`INSERT INTO lesson_log (session_id, kind, template_id, turn, origin, origin_ref, content_sha256, at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(row.session_id, row.kind, row.template_id, row.turn, row.origin, row.origin_ref, row.content_sha256, new Date().toISOString())
+      .run(row.session_id, row.kind, row.template_id, row.turn, row.origin, row.origin_ref, row.content_sha256, new Date().toISOString()).lastInsertRowid)
   }
 
   log(sessionId: string, limit = 100): LessonLogRow[] {
@@ -776,14 +777,14 @@ function parseVerdict(origin: string | null): { verdict: Verdict; ref: string } 
   return m === null ? null : { verdict: m[1] as Verdict, ref: m[2]! }
 }
 
-type VerdictResult = { ok: true; id: string; round: number | null; verdict: Verdict; ref: string } | { ok: false; code: 'not-found' | 'bad-request'; error: string }
+type VerdictResult = { ok: true; id: string; round: number | null; verdict: Verdict; ref: string; duplicate: boolean } | { ok: false; code: 'not-found' | 'bad-request'; error: string }
 
 /**
  * The owner attaches an external verdict to a lesson (B3b, owner 2026-11-21). Only recorded: it never closes, reopens or
  * misses a round, and the session has no tool to write one (the verdict comes from someone other than the session being
  * judged). §5.16: the lesson need not have been recalled; the verdict names its latest recall round when there is one.
  */
-export function attachVerdict(store: TemplateStore, templateId: string, verdict: unknown, ref: unknown): VerdictResult {
+export function attachVerdict(store: TemplateStore, templateId: string, verdict: unknown, ref: unknown, key?: unknown): VerdictResult {
   if (verdict !== 'pass' && verdict !== 'fail') return { ok: false, code: 'bad-request', error: 'verdict must be pass or fail' }
   const text = typeof ref === 'string' ? oneLineText(ref) : ''
   const n = [...text].length
@@ -791,8 +792,22 @@ export function attachVerdict(store: TemplateStore, templateId: string, verdict:
   const cue = store.lessons.cue(templateId)
   if (cue === undefined || !lessonsOf(store, cue.session_id).some(l => l.id === templateId)) return { ok: false, code: 'not-found', error: 'no such lesson of a session' }
   const round = store.lessons.latestRecall(templateId)
-  store.lessons.record({ session_id: cue.session_id, kind: 'round-verdict', template_id: templateId, turn: null, origin: `${verdict}:${text}`, origin_ref: round === undefined ? null : String(round.seq), content_sha256: null })
-  return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text }
+  // §5.17: the verdict carries points. Condition 3: a client idempotency key already seen in this session replays
+  // the first result and writes nothing. Without one, the event rides the verdict row's own seq.
+  const history = replayPoints(store.lessons.pointEvents(cue.session_id)).events
+  const idempotencyKey = typeof key === 'string' && key !== '' ? key : undefined
+  if (idempotencyKey !== undefined && history.some(event => event.idempotencyKey === idempotencyKey)) {
+    const latest = store.lessons.log(cue.session_id, 500).filter(row => row.kind === 'round-verdict').at(-1)?.origin ?? null
+    const prior = parseVerdict(latest)
+    if (prior !== null) return { ok: true, id: templateId, round: round?.seq ?? null, verdict: prior.verdict, ref: prior.ref, duplicate: true }
+  }
+  const seq = store.lessons.record({ session_id: cue.session_id, kind: 'round-verdict', template_id: templateId, turn: null, origin: `${verdict}:${text}`, origin_ref: round === undefined ? null : String(round.seq), content_sha256: null })
+  store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent(verdict, text, idempotencyKey ?? `verdict-${String(seq)}`), origin_ref: `verdict:${String(seq)}`, content_sha256: null })
+  // Graduation (once): three owner passes in a row, no recurrence in 14 days, judged on the history before this pass.
+  if (verdict === 'pass' && graduatesOnPass(history, new Date().toISOString())) {
+    store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent('graduate', templateId, `graduate-${String(seq)}`), origin_ref: `verdict:${String(seq)}`, content_sha256: null })
+  }
+  return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: false }
 }
 
 /** Similarity of two lesson texts: Dice coefficient over character bigrams, ignoring whitespace and punctuation. */
