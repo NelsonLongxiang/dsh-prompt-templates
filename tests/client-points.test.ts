@@ -43,6 +43,13 @@ test('§5.17 loadPoints is null on an older host (no points), a bad status, or a
   try { assert.equal(await loadPoints('s1'), null) } finally { broken.restore() }
 })
 
+test('§5.17 loadPoints keeps real zero and rejects scores outside the range', async () => {
+  for (const [total, expected] of [[0, { total: 0, events: [] }], [100, { total: 100, events: [] }], [-1, null], [101, null]] as const) {
+    const stub = stubFetch(() => json(200, { points: { total, events: [] } }))
+    try { assert.deepEqual(await loadPoints('s1'), expected) } finally { stub.restore() }
+  }
+})
+
 test('§5.17 loadPoints drops malformed events and keeps the well-formed ones', async () => {
   const stub = stubFetch(() => json(200, { points: { total: 50, events: [
     { kind: 'mystery', delta: 1, at: 'x', idempotencyKey: 'a' },

@@ -68,6 +68,7 @@ function peerSlotSpec(file: string, slot: string): { kind: string, scope: string
 const PEER_SLOTS = {
   'shell.overlay': 'node_modules/@deepseek-ai/dsh-client-ui-layout/lib/types/client/index.d.ts',
   'conversation.input.right': 'node_modules/@deepseek-ai/dsh-client-ui-conversation/lib/types/client/contract/slots.d.ts',
+  'conversation.input.dock': 'node_modules/@deepseek-ai/dsh-client-ui-conversation/lib/types/client/contract/slots.d.ts',
   'sidebar.right.pane.tab': 'node_modules/@deepseek-ai/dsh-client-ui-sidebar-right/lib/types/client/contract/slots.d.ts',
   // §5.16 lesson ribbon: the header knot is appended to this list slot (the real registry waits on an older host).
   'conversation.session.header.utilities': 'node_modules/@deepseek-ai/dsh-client-ui-conversation/lib/types/client/contract/slots.d.ts',
@@ -420,9 +421,12 @@ test('client plugin loads against declared 0.2 slots, locale, and the sidebar ta
     assert.equal(live.getSnapshot().everOpened, true)
 
     const composer = core.entries('conversation.input.right')
-    assert.equal(composer.length, 1)
-    assert.equal(composer[0]?.options.id, 'prompt-templates')
-    const toggle = composer[0]?.inject?.() as { toggle: () => void, attachSession: (id: string) => void }
+    // The panel button and (S3a) the session RSI badge share the composer's right slot; the badge also has a dock twin
+    // for narrow composers, and the plugin picks one of the two by width.
+    assert.deepEqual(composer.map(entry => entry.options.id).sort(), ['prompt-templates', 'prompt-templates-rsi-score'])
+    assert.deepEqual(core.entries('conversation.input.dock').map(entry => entry.options.id), ['prompt-templates-rsi-score'])
+    const button = composer.find(entry => entry.options.id === 'prompt-templates')
+    const toggle = button?.inject?.() as { toggle: () => void, attachSession: (id: string) => void }
     toggle.attachSession('sess-contract')
     assert.equal(panel.targetSession(), 'sess-contract')
     toggle.toggle()
