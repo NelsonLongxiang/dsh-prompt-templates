@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from './slots.ts'
-import { attachLessonVerdict, type TemplateActionResult } from './api.ts'
+import { attachLessonVerdict, loadPoints, type TemplateActionResult } from './api.ts'
 import { LessonVerdictAction } from './lesson-verdict.ts'
 import { recallReference, type LessonRecall } from './lesson-recalls.ts'
 import css from './LessonRecallCard.module.css'
@@ -14,12 +14,33 @@ export interface LessonRecallFace {
 type Locale = PropsLocale<'promptTemplates'>
 type Tail = PropsRuntime<'conversation.chat.turnTail'> & Locale & LessonRecallFace
 
-function VerdictCard({ model, reference, sessionId, verdictConfirmed, t }: Locale & Pick<LessonRecallFace, 'verdictConfirmed'> & { model: LessonRecall; reference: string; sessionId: string }) {
+/**
+ * The references this session already has a verdict on. Null when the score could not be read (older
+ * host, bad status, malformed payload): a failed read never locks a card, so the owner can still judge.
+ */
+export type JudgedRefs = ReadonlySet<string> | null
+
+/** Only a pass or a fail is a verdict on the reference; recurrence and graduate events carry other refs. */
+export function judgedReferences(points: { readonly events: readonly { readonly kind: string; readonly ref: string | null }[] } | null): JudgedRefs {
+  if (points === null) return null
+  const refs = new Set<string>()
+  for (const event of points.events) {
+    if ((event.kind === 'pass' || event.kind === 'fail') && event.ref !== null) refs.add(event.ref)
+  }
+  return refs
+}
+
+function VerdictCard({ model, reference, sessionId, verdictConfirmed, alreadyJudged, t }: Locale & Pick<LessonRecallFace, 'verdictConfirmed'> & { model: LessonRecall; reference: string; sessionId: string; alreadyJudged: boolean }) {
   const action = useMemo(() => new LessonVerdictAction(model.id, reference, a => attachLessonVerdict(a.lessonId, a.verdict, a.ref, a.key)), [model.id, reference])
-  const [state, setState] = useState<'idle' | 'pending' | 'failed' | 'saved'>('idle')
+  // S3b: a verdict already recorded for this reference survives a page refresh — the card comes back
+  // locked, so a second click cannot score the same recall again under a new key.
+  const [state, setState] = useState<'idle' | 'pending' | 'failed' | 'saved'>(alreadyJudged ? 'saved' : 'idle')
   const [code, setCode] = useState<string | null>(null)
   const alive = useRef(true)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  // The score may arrive after the card mounted: a reference that turns out judged locks the card then,
+  // and only forward — an idle card never goes back once it has been submitted or is in flight.
+  useEffect(() => { if (alreadyJudged) setState(previous => previous === 'idle' ? 'saved' : previous) }, [alreadyJudged])
   const accept = (job: Promise<TemplateActionResult> | null): void => {
     if (job === null) return
     setState('pending')
@@ -45,6 +66,13 @@ function VerdictCard({ model, reference, sessionId, verdictConfirmed, t }: Local
 
 function CompletedRecalls({ sessionId, turn, seq, loadRecalls, verdictConfirmed, t }: Tail) {
   const [models, setModels] = useState<readonly LessonRecall[] | null>(null)
+  // S3b: read the session's point events once per tail; each card is judged on its own recall reference.
+  const [judged, setJudged] = useState<JudgedRefs>(null)
+  useEffect(() => {
+    let current = true
+    void loadPoints(sessionId).then(points => { if (current) setJudged(judgedReferences(points)) })
+    return () => { current = false }
+  }, [sessionId])
   useEffect(() => {
     let current = true
     void loadRecalls(sessionId).then(rows => { if (current) setModels(rows?.filter(row => row.turn === turn.turn) ?? null) })
@@ -52,7 +80,7 @@ function CompletedRecalls({ sessionId, turn, seq, loadRecalls, verdictConfirmed,
   }, [sessionId, turn.turn, loadRecalls])
   return <>{models?.map(model => {
     const reference = recallReference(sessionId, turn.turn, seq, model.recallSeq)
-    return reference.length > 500 ? null : <VerdictCard key={model.recallSeq} model={model} reference={reference} sessionId={sessionId} verdictConfirmed={verdictConfirmed} t={t} />
+    return reference.length > 500 ? null : <VerdictCard key={model.recallSeq} model={model} reference={reference} sessionId={sessionId} verdictConfirmed={verdictConfirmed} alreadyJudged={judged?.has(reference) ?? false} t={t} />
   })}</>
 }
 
