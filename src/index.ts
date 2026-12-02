@@ -24,7 +24,7 @@
  *   POST   /plugins/dsh-prompt-templates/library/import             → { plan } (versioned pack; dry run unless apply: true)
  *   GET    /plugins/dsh-prompt-templates/interventions?session_id=&since=&source=&limit= → { items, schema } (read-only, v9)
  *   POST   /plugins/dsh-prompt-templates/interventions/manual       → { intervention } (the panel's insert/send/interject)
- *   GET    /plugins/dsh-prompt-templates/lessons?session_id=        → { items, log, schema } (read-only, v11; no lesson text)
+ *   GET    /plugins/dsh-prompt-templates/lessons?session_id=        → { items, points, log, schema } (read-only, v11; no lesson text; points = the session's RSI score, §5.17)
  *   PATCH  /plugins/dsh-prompt-templates/lessons/:template_id       { pinned } → { id, pinned } (the owner pins; phase 2)
  *   GET    /plugins/dsh-prompt-templates/version                    → { name, version, schema, loaded_at, features } (B5b; read-only)
  *   POST   /plugins/dsh-prompt-templates/lessons/:template_id/verdict { verdict, ref } → { id, round, verdict, ref } (B3b; owner only, never closes a round)
@@ -56,6 +56,8 @@ import { registerSelfCheck } from './self-check.ts'
 import { registerWorkshopSync } from './workshop-sync-host.ts'
 import { DEFAULT_WORKSHOP_SYNC, type WorkshopSyncConfig } from './workshop-sync.ts'
 import { BUILTIN_LESSON_TYPES, DEFAULT_LESSONS_CONFIG, attachVerdict, decideLessonType, lessonChurn, lessonsOf, openCardRound, pinLesson, registerLessons, type LessonsConfig } from './lessons.ts'
+import { replayPoints } from './points.ts'
+import { browserOwnerProof } from './owner-proof.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -278,7 +280,7 @@ export function apply(ctx: Context, config: Config): void {
           const agents = registry?.list?.()
           return agents ? { running: agents.filter(a => a.status === 'running').length, live: agents.length } : { running: null, live: null }
         } catch { return { running: null, live: null } }
-      }, previewSystem, workshop.status) },
+      }, previewSystem, workshop.status, () => { try { return ctx.get('connection') } catch { return undefined } }) },
     }), 'prompt-templates: api routes')
   }
   registerRoutes()
@@ -287,6 +289,19 @@ export function apply(ctx: Context, config: Config): void {
       registerRoutes()
     }
   })
+}
+
+/**
+ * §5.17 conditions 1 and 2: the request must be same-origin, and must be the host's authenticated browser owner.
+ * Sec-Fetch-Site must be same-origin or none — a missing header is refused (headless callers send none), which is
+ * stricter than dsh-open-a2a-net's check on purpose: the approved face says missing rejects. The Host Connection
+ * service then admits the unchanged request; only its browser-owner Peer passes, never an API Peer. A missing,
+ * older or failing service fails closed (503): there is no unauthenticated fallback.
+ */
+function requireBrowserOwner(req: { headers: Record<string, string | string[] | undefined> }, connection: () => unknown): { ok: true; peer: { id: string } } | { ok: false; status: 401 | 403 | 503; code: 'owner-proof' | 'owner-auth-unavailable'; error: string } {
+  const site = req.headers['sec-fetch-site']
+  if (site !== 'same-origin' && site !== 'none') return { ok: false, status: 403, code: 'owner-proof', error: '此请求不是同源发起，未执行操作。' }
+  try { return browserOwnerProof(connection(), req) } catch { return { ok: false, status: 503, code: 'owner-auth-unavailable', error: '当前 DSH 的浏览器主人鉴权服务不可用，未执行操作；请升级或恢复宿主鉴权服务后重试。' } }
 }
 
 /** Dispatch one API request against the template store. */
@@ -302,6 +317,7 @@ async function handle(
   systemImpact?: () => { running: number | null; live: number | null },
   systemPreview?: (sessionId: string) => SystemPromptPreview,
   workshopStatus?: ReturnType<typeof registerWorkshopSync>['status'],
+  connection: () => unknown = () => undefined,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://x')
   const segments = url.pathname.split('/').filter(part => part !== '')
@@ -402,7 +418,9 @@ async function handle(
         })
         const types = [...BUILTIN_LESSON_TYPES.map(t => ({ name: t.name, description: t.description, builtin: true, status: 'approved' })),
           ...store.lessons.types(sessionId).map(t => ({ name: t.name, description: t.description, builtin: false, status: t.status, proposed_at: t.proposed_at, decided_at: t.decided_at }))]
-        return json(res, 200, { schema: SCHEMA_VERSION, items, types, cards: store.lessons.cardStats(sessionId), log: store.lessons.log(sessionId, Number(url.searchParams.get('limit') ?? 100)) })
+        // §5.17: the session's RSI score, replayed from every point event (not only the log window below).
+        const points = replayPoints(store.lessons.pointEvents(sessionId))
+        return json(res, 200, { schema: SCHEMA_VERSION, items, types, cards: store.lessons.cardStats(sessionId), points, log: store.lessons.log(sessionId, Number(url.searchParams.get('limit') ?? 100)) })
       }
       // Phase 2: the owner pins a lesson; it is loaded at the session's next start, resume or compaction.
       const lessonId = rest[0]
@@ -413,11 +431,14 @@ async function handle(
         if (!result.ok) return json(res, result.code === 'not-found' ? 404 : 409, errorBody(result.code, result.error))
         return json(res, 200, { id: result.id, pinned: result.pinned })
       }
-      // B3b: the owner attaches an external verdict (review, CI, receipt) to the lesson's latest round. Recorded only.
+      // B3b (§5.16) + §5.17 permission face: the owner attaches an external verdict, and with it a point event.
+      // Gate first (conditions 1, 2, 7): same-origin, then the host's browser owner; any failure writes nothing.
+      const proof = requireBrowserOwner(req, connection)
+      if (!proof.ok) return json(res, proof.status, errorBody(proof.code, proof.error))
       if (lessonId !== undefined && rest.length === 2 && rest[1] === 'verdict' && method === 'POST') {
         const body = await readJson(req)
-        const result = attachVerdict(client(), decodeURIComponent(lessonId), body['verdict'], body['ref'])
-        if (!result.ok) return json(res, result.code === 'not-found' ? 404 : 400, errorBody(result.code, result.error))
+        const result = attachVerdict(client(), decodeURIComponent(lessonId), body['verdict'], body['ref'], body['key'], proof.peer.id)
+        if (!result.ok) return json(res, result.code === 'not-found' ? 404 : result.code === 'conflict' ? 409 : 400, errorBody(result.code, result.error))
         return json(res, 200, result)
       }
       return json(res, 405, errorBody('method-not-allowed', `${method} ${url.pathname}`))

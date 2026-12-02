@@ -34,6 +34,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { extractFeatures } from './event-features.ts'
 import type { ObservationFeatures, ToolOutcomeProbe } from './event-features.ts'
 import { contentDigest } from './interventions.ts'
+import { encodePointEvent, graduatesOnPass, replayPoints } from './points.ts'
 import type { TemplateStore } from './store.ts'
 import { objectParameters, registerWhenToolsReady, withOutput } from './tool-registry.ts'
 
@@ -233,7 +234,7 @@ export interface CueRow extends CueFeatures {
   readonly created_at: string
 }
 
-export type LessonLogKind = 'prompted' | 'written' | 'superseded' | 'recalled' | 'pinned-loaded' | 'card-injected' | 'round-closed' | 'round-missed' | 'round-na' | 'type-proposed' | 'type-decided' | 'round-verdict' | 'self-pinned' | 'self-unpinned' | 'owner-unpinned' | 'delivered'
+export type LessonLogKind = 'prompted' | 'written' | 'superseded' | 'recalled' | 'pinned-loaded' | 'card-injected' | 'round-closed' | 'round-missed' | 'round-na' | 'type-proposed' | 'type-decided' | 'round-verdict' | 'self-pinned' | 'self-unpinned' | 'owner-unpinned' | 'delivered' | 'point-event'
 
 /** How a recall round ended: the recalled lesson rewritten, a new lesson written, or nothing by the deadline. */
 export type RoundOutcome = 'updated' | 'written' | 'none'
@@ -354,15 +355,24 @@ export class LessonStore {
     this.#db.prepare('UPDATE lesson_cues SET last_recalled_turn = ?, recall_count = recall_count + 1 WHERE template_id = ?').run(turn, templateId)
   }
 
-  record(row: Omit<LessonLogRow, 'seq' | 'at'>): void {
-    this.#db.prepare(`INSERT INTO lesson_log (session_id, kind, template_id, turn, origin, origin_ref, content_sha256, at)
+  /** Append one log row; returns its seq so a later row can point back at it. */
+  record(row: Omit<LessonLogRow, 'seq' | 'at'>): number {
+    const result = this.#db.prepare(`INSERT INTO lesson_log (session_id, kind, template_id, turn, origin, origin_ref, content_sha256, at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(row.session_id, row.kind, row.template_id, row.turn, row.origin, row.origin_ref, row.content_sha256, new Date().toISOString())
+    return Number(result.lastInsertRowid)
   }
 
   log(sessionId: string, limit = 100): LessonLogRow[] {
     return this.#db.prepare('SELECT * FROM (SELECT * FROM lesson_log WHERE session_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq')
       .all(sessionId, Math.max(1, Math.min(500, Math.trunc(limit)))) as unknown as LessonLogRow[]
+  }
+
+  /** §5.17: the session's point events, oldest first — every row of the kind, not only the last `limit` log rows, so the score is replayed from all of them. With `templateId`, only that lesson's (graduation is per lesson). */
+  pointEvents(sessionId: string, templateId?: string): Array<{ origin: string | null; at: string }> {
+    return templateId === undefined
+      ? this.#db.prepare("SELECT origin, at FROM lesson_log WHERE session_id = ? AND kind = 'point-event' ORDER BY seq").all(sessionId) as Array<{ origin: string | null; at: string }>
+      : this.#db.prepare("SELECT origin, at FROM lesson_log WHERE session_id = ? AND template_id = ? AND kind = 'point-event' ORDER BY seq").all(sessionId, templateId) as Array<{ origin: string | null; at: string }>
   }
 
   lastPromptTurn(sessionId: string): number | undefined {
@@ -456,8 +466,14 @@ export class LessonStore {
 
   /** Note one call that matched a lesson's cue: whether it failed, and whether the lesson had been recalled by then. */
   recordHit(sessionId: string, templateId: string, callId: string, turn: number | null, failed: boolean, afterRecall: boolean): void {
-    this.#db.prepare('INSERT INTO lesson_hits (session_id, template_id, call_id, turn, failed, after_recall, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(sessionId, templateId, callId, turn, failed ? 1 : 0, afterRecall ? 1 : 0, new Date().toISOString())
+    const at = new Date().toISOString()
+    const hit = this.#db.prepare('INSERT INTO lesson_hits (session_id, template_id, call_id, turn, failed, after_recall, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(sessionId, templateId, callId, turn, failed ? 1 : 0, afterRecall ? 1 : 0, at)
+    // §5.17: a failure in a lesson's situation after it was handed to the model is a recurrence, and costs 5.
+    // The event rides the hit's own row number, so one hit is one event — never twice.
+    if (failed && afterRecall) {
+      this.record({ session_id: sessionId, kind: 'point-event', template_id: templateId, turn, origin: encodePointEvent('recurrence', callId, `hit-${String(hit.lastInsertRowid)}`), origin_ref: `hit:${String(hit.lastInsertRowid)}`, content_sha256: null })
+    }
   }
 
   /**
@@ -764,14 +780,14 @@ function parseVerdict(origin: string | null): { verdict: Verdict; ref: string } 
   return m === null ? null : { verdict: m[1] as Verdict, ref: m[2]! }
 }
 
-type VerdictResult = { ok: true; id: string; round: number | null; verdict: Verdict; ref: string } | { ok: false; code: 'not-found' | 'bad-request'; error: string }
+type VerdictResult = { ok: true; id: string; round: number | null; verdict: Verdict; ref: string; duplicate: boolean } | { ok: false; code: 'not-found' | 'bad-request' | 'conflict'; error: string }
 
 /**
  * The owner attaches an external verdict to a lesson (B3b, owner 2026-11-21). Only recorded: it never closes, reopens or
  * misses a round, and the session has no tool to write one (the verdict comes from someone other than the session being
  * judged). §5.16: the lesson need not have been recalled; the verdict names its latest recall round when there is one.
  */
-export function attachVerdict(store: TemplateStore, templateId: string, verdict: unknown, ref: unknown): VerdictResult {
+export function attachVerdict(store: TemplateStore, templateId: string, verdict: unknown, ref: unknown, key?: unknown, operator?: string): VerdictResult {
   if (verdict !== 'pass' && verdict !== 'fail') return { ok: false, code: 'bad-request', error: 'verdict must be pass or fail' }
   const text = typeof ref === 'string' ? oneLineText(ref) : ''
   const n = [...text].length
@@ -779,8 +795,31 @@ export function attachVerdict(store: TemplateStore, templateId: string, verdict:
   const cue = store.lessons.cue(templateId)
   if (cue === undefined || !lessonsOf(store, cue.session_id).some(l => l.id === templateId)) return { ok: false, code: 'not-found', error: 'no such lesson of a session' }
   const round = store.lessons.latestRecall(templateId)
-  store.lessons.record({ session_id: cue.session_id, kind: 'round-verdict', template_id: templateId, turn: null, origin: `${verdict}:${text}`, origin_ref: round === undefined ? null : String(round.seq), content_sha256: null })
-  return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text }
+  // §5.17 conditions 3, 5, 6, 7: the key check and both writes run inside one IMMEDIATE transaction over the plugin
+  // file, so a verdict row never stands without its point event (or the reverse), and two connections racing the
+  // same key serialize: the second reads the first's event and replays or conflicts instead of scoring twice.
+  return store.transaction((): VerdictResult => {
+    const history = replayPoints(store.lessons.pointEvents(cue.session_id)).events
+    const idempotencyKey = typeof key === 'string' && key !== '' ? key : undefined
+    if (idempotencyKey !== undefined) {
+      const seen = history.find(event => event.idempotencyKey === idempotencyKey)
+      // Same key, same body: replay the first result and write nothing. Same key, different body: a conflict (409), nothing written.
+      if (seen !== undefined && seen.kind === verdict && seen.ref === text) return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: true }
+      if (seen !== undefined) return { ok: false, code: 'conflict', error: `idempotency key ${idempotencyKey} was already used for a different verdict` }
+    }
+    const seq = store.lessons.record({ session_id: cue.session_id, kind: 'round-verdict', template_id: templateId, turn: null, origin: `${verdict}:${text}`, origin_ref: round === undefined ? null : String(round.seq), content_sha256: null })
+    const auditRef = `verdict:${String(seq)}` + (operator === undefined ? '' : `;by=${oneLineText(operator)}`)
+    store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent(verdict, text, idempotencyKey ?? `verdict-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
+    // Graduation is this lesson's, not the session's: its own events so far plus the pass just recorded. Once.
+    if (verdict === 'pass') {
+      const mine = replayPoints(store.lessons.pointEvents(cue.session_id, templateId)).events
+      const now = new Date().toISOString()
+      if (graduatesOnPass(mine, now)) {
+        store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent('graduate', templateId, `graduate-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
+      }
+    }
+    return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: false }
+  })
 }
 
 /** Similarity of two lesson texts: Dice coefficient over character bigrams, ignoring whitespace and punctuation. */
