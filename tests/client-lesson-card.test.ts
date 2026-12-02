@@ -27,6 +27,7 @@ function hooks() {
   }
 }
 function elements(value: any): any[] { if (Array.isArray(value)) return value.flatMap(elements); if (!React.isValidElement(value)) return []; const e = value as any; return [e, ...elements(e.props.children)] }
+function textOf(value: any): string { if (Array.isArray(value)) return value.map(textOf).join(''); if (React.isValidElement(value)) return textOf((value as any).props.children); return value == null || typeof value === 'boolean' ? '' : String(value) }
 function child(element: any, h: ReturnType<typeof hooks>) { return h.render(() => element.type(element.props)) }
 const flush = async () => { await new Promise(resolve => setImmediate(resolve)) }
 const t = (key: keyof typeof zh) => zh[key]
@@ -49,7 +50,7 @@ test('actual card handlers suppress a pending second click and refresh the visib
   outer.ref.current = { closest: () => ({ clientWidth: 900 }) }; badgeHooks.commit()
   const scoreElement = child(badge, badgeHooks).props.children
   child(scoreElement, scoreHooks); scoreHooks.commit(); await flush()
-  assert.ok(JSON.stringify(child(scoreElement, scoreHooks)).includes('RSI 50'))
+  assert.ok(textOf(child(scoreElement, scoreHooks)).includes('RSI 50'))
   const tail = LessonRecallTail({ sessionId: 's', turn: { turn: 7, status: 'closed' }, seq: 90, t,
     loadRecalls: async () => [{ id: 'l', key: '验', text: 'Read the result first.', turn: 7, recallSeq: 11 }],
     verdictConfirmed: (id: string) => bus.confirmed(id),
@@ -65,7 +66,7 @@ test('actual card handlers suppress a pending second click and refresh the visib
   assert.ok(elements(view).filter(e => e.type === 'button').every(e => e.props.disabled))
   release(); await flush(); await flush()
   assert.equal(posts, 1); assert.equal(reads, 2, 'confirmation invalidates the same visible session without a session switch')
-  assert.ok(JSON.stringify(child(scoreElement, scoreHooks)).includes('RSI 53'))
+  assert.ok(textOf(child(scoreElement, scoreHooks)).includes('RSI 53'))
   cardHooks.close(); scoreHooks.close(); bus.confirmed('s'); await flush(); assert.equal(reads, 2)
 })
 
