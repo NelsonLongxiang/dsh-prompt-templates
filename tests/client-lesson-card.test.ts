@@ -52,11 +52,13 @@ test('actual card handlers suppress a pending second click and refresh the visib
   child(scoreElement, scoreHooks); scoreHooks.commit(); await flush()
   assert.ok(textOf(child(scoreElement, scoreHooks)).includes('RSI 50'))
   const tail = LessonRecallTail({ sessionId: 's', turn: { turn: 7, status: 'closed' }, seq: 90, t,
-    loadRecalls: async () => [{ id: 'l', key: '验', text: 'Read the result first.', turn: 7, recallSeq: 11 }],
+    loadRecalls: async () => [{ id: 'l', key: '验', text: 'Read the result first.', turn: 7, recallSeq: 11 }, { id: 'other-turn', key: '找', text: 'A different turn.', turn: 8, recallSeq: 12 }],
     verdictConfirmed: (id: string) => bus.confirmed(id),
   } as any) as any
   child(tail, tailHooks); tailHooks.commit(); await flush()
-  const card = child(tail, tailHooks).props.children[0]
+  const cards = child(tail, tailHooks).props.children
+  assert.equal(cards.length, 1, 'the tail does not rate another completed turn')
+  const card = cards[0]
   let view = child(card, cardHooks); cardHooks.commit()
   let buttons = elements(view).filter(e => e.type === 'button')
   assert.deepEqual(buttons.map(b => b.props.children), ['判为正确 +3', '判为错误 −5'])
