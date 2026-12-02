@@ -777,7 +777,7 @@ function parseVerdict(origin: string | null): { verdict: Verdict; ref: string } 
   return m === null ? null : { verdict: m[1] as Verdict, ref: m[2]! }
 }
 
-type VerdictResult = { ok: true; id: string; round: number | null; verdict: Verdict; ref: string; duplicate: boolean } | { ok: false; code: 'not-found' | 'bad-request'; error: string }
+type VerdictResult = { ok: true; id: string; round: number | null; verdict: Verdict; ref: string; duplicate: boolean } | { ok: false; code: 'not-found' | 'bad-request' | 'conflict'; error: string }
 
 /**
  * The owner attaches an external verdict to a lesson (B3b, owner 2026-11-21). Only recorded: it never closes, reopens or
@@ -796,10 +796,12 @@ export function attachVerdict(store: TemplateStore, templateId: string, verdict:
   // the first result and writes nothing. Without one, the event rides the verdict row's own seq.
   const history = replayPoints(store.lessons.pointEvents(cue.session_id)).events
   const idempotencyKey = typeof key === 'string' && key !== '' ? key : undefined
-  if (idempotencyKey !== undefined && history.some(event => event.idempotencyKey === idempotencyKey)) {
-    const latest = store.lessons.log(cue.session_id, 500).filter(row => row.kind === 'round-verdict').at(-1)?.origin ?? null
-    const prior = parseVerdict(latest)
-    if (prior !== null) return { ok: true, id: templateId, round: round?.seq ?? null, verdict: prior.verdict, ref: prior.ref, duplicate: true }
+  if (idempotencyKey !== undefined) {
+    const seen = history.find(event => event.idempotencyKey === idempotencyKey)
+    // Same key, same body: replay the first result and write nothing. Same key, different body: a conflict (409), nothing written.
+    if (seen !== undefined && seen.kind === verdict && seen.ref === text) return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: true }
+    if (seen !== undefined) return { ok: false, code: 'conflict', error: `idempotency key ${idempotencyKey} was already used for a different verdict` }
+  }
   }
   const seq = store.lessons.record({ session_id: cue.session_id, kind: 'round-verdict', template_id: templateId, turn: null, origin: `${verdict}:${text}`, origin_ref: round === undefined ? null : String(round.seq), content_sha256: null })
   store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent(verdict, text, idempotencyKey ?? `verdict-${String(seq)}`), origin_ref: `verdict:${String(seq)}`, content_sha256: null })

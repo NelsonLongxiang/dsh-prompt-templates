@@ -901,6 +901,10 @@ test('host (§5.17 S2): the browser owner verdict records its point event in the
     const after = (await request(route, `${BASE}/lessons?session_id=${S}`)).body
     assert.equal(after.points.total, 45, 'a replay is not scored again')
     assert.equal(after.verdicts.fail, 1, 'a replay writes no second verdict row')
+    // Same key with a different body is a conflict: 409, and nothing written.
+    const clash = await request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict: 'pass', ref: 'PR #9', key: 'click-1' })
+    assert.equal(clash.status, 409)
+    assert.equal((await request(route, `${BASE}/lessons?session_id=${S}`)).body.points.total, 45, 'a conflicting replay writes nothing')
     // Without a key each verdict is its own event (the verdict row's own seq).
     assert.equal((await request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict: 'pass', ref: 'PR #2' })).status, 200)
     assert.equal((await request(route, `${BASE}/lessons?session_id=${S}`)).body.points.total, 48)

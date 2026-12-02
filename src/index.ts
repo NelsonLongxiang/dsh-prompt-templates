@@ -439,7 +439,7 @@ async function handle(
       if (lessonId !== undefined && rest.length === 2 && rest[1] === 'verdict' && method === 'POST') {
         const body = await readJson(req)
         const result = attachVerdict(client(), decodeURIComponent(lessonId), body['verdict'], body['ref'])
-        if (!result.ok) return json(res, result.code === 'not-found' ? 404 : 400, errorBody(result.code, result.error))
+        if (!result.ok) return json(res, result.code === 'not-found' ? 404 : result.code === 'conflict' ? 409 : 400, errorBody(result.code, result.error))
         return json(res, 200, result)
       }
       return json(res, 405, errorBody('method-not-allowed', `${method} ${url.pathname}`))
