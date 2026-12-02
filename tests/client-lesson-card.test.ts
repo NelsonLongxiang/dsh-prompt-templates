@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { register } from 'node:module'
 import { test } from 'node:test'
 import { RsiRefresh } from '../src/client/lesson-verdict.ts'
+import { recallReference } from '../src/client/lesson-recalls.ts'
 import { zh } from '../src/client/locales.ts'
 register('./dsh-contract-loader.mjs', import.meta.url)
 const { LessonRecallTail } = await import('../src/client/LessonRecallCard.tsx')
@@ -43,13 +44,75 @@ test('actual card handlers suppress a pending second click and refresh the visib
   let buttons = elements(view).filter(e => e.type === 'button')
   assert.deepEqual(buttons.map(b => b.props.children), ['判为正确 +3', '判为错误 −5'])
   buttons[0].props.onClick(); buttons[1].props.onClick()
-  await Promise.resolve(); assert.equal(posts, 1); assert.equal(reads, 1)
+  await Promise.resolve(); assert.equal(posts, 1); assert.equal(reads, 2, 'the badge score read plus the tail reading point events to restore judged cards (S3b)')
   view = child(card, cardHooks)
   assert.ok(elements(view).filter(e => e.type === 'button').every(e => e.props.disabled))
   release(); await flush(); await flush()
-  assert.equal(posts, 1); assert.equal(reads, 2, 'confirmation invalidates the same visible session without a session switch')
+  assert.equal(posts, 1); assert.equal(reads, 3, 'confirmation invalidates the same visible session without a session switch (the first two reads are the badge and the S3b restore)')
   assert.ok(textOf(child(scoreElement, scoreHooks)).includes('RSI 53'))
-  cardHooks.close(); scoreHooks.close(); bus.confirmed('s'); await flush(); assert.equal(reads, 2)
+  cardHooks.close(); scoreHooks.close(); bus.confirmed('s'); await flush(); assert.equal(reads, 3)
+})
+
+test('S3b: after a page refresh a card whose reference already has a verdict comes back locked, and a click does not score again', async test => {
+  const cardHooks = hooks(), tailHooks = hooks(); test.after(() => { cardHooks.close(); tailHooks.close() })
+  let posts = 0
+  const reference = recallReference('s', 7, 90, 11)
+  test.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+    if (init?.method === 'POST') { posts++; return new Response('{}', { status: 200 }) }
+    return new Response(JSON.stringify({ points: { total: 53, events: [{ kind: 'pass', delta: 3, at: '2026-12-02T00:00:00.000Z', ref: reference, idempotencyKey: 'k1' }] } }), { status: 200 })
+  })
+  const tail = LessonRecallTail({ sessionId: 's', turn: { turn: 7, status: 'closed' }, seq: 90, t,
+    loadRecalls: async () => [{ id: 'l', key: '验', text: 'Read the result first.', turn: 7, recallSeq: 11 }], verdictConfirmed: () => {},
+  } as any) as any
+  child(tail, tailHooks); tailHooks.commit(); await flush(); await flush()
+  const card = child(tail, tailHooks).props.children[0]
+  const view = child(card, cardHooks); cardHooks.commit()
+  const buttons = elements(view).filter(e => e.type === 'button')
+  assert.equal(buttons.length, 2)
+  assert.ok(buttons.every(b => b.props.disabled), 'both verdict buttons are locked for an already judged reference')
+  assert.ok(textOf(view).includes('判决已保存'), 'the card shows the saved state rather than a fresh choice')
+  buttons[0].props.onClick(); buttons[1].props.onClick(); await flush()
+  assert.equal(posts, 0, 'a locked card never posts, so the same recall cannot be scored twice')
+})
+
+test('S3b: a card whose reference has no verdict yet stays clickable', async test => {
+  const cardHooks = hooks(), tailHooks = hooks(); test.after(() => { cardHooks.close(); tailHooks.close() })
+  let posts = 0
+  test.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+    if (init?.method === 'POST') { posts++; const b = JSON.parse(String(init.body)); return new Response(JSON.stringify({ id: 'l', ...b }), { status: 200 }) }
+    return new Response(JSON.stringify({ points: { total: 53, events: [{ kind: 'pass', delta: 3, at: '2026-12-02T00:00:00.000Z', ref: recallReference('s', 7, 90, 99), idempotencyKey: 'other' }] } }), { status: 200 })
+  })
+  const tail = LessonRecallTail({ sessionId: 's', turn: { turn: 7, status: 'closed' }, seq: 90, t,
+    loadRecalls: async () => [{ id: 'l', key: '验', text: 'Read the result first.', turn: 7, recallSeq: 11 }], verdictConfirmed: () => {},
+  } as any) as any
+  child(tail, tailHooks); tailHooks.commit(); await flush(); await flush()
+  const card = child(tail, tailHooks).props.children[0]
+  let view = child(card, cardHooks); cardHooks.commit()
+  const buttons = elements(view).filter(e => e.type === 'button')
+  assert.ok(buttons.every(b => !b.props.disabled), 'a verdict on a different reference does not lock this card')
+  buttons[0].props.onClick(); await flush(); await flush()
+  assert.equal(posts, 1, 'the unjudged card still records its verdict')
+})
+
+test('S3b: when the score cannot be read the card is not locked by mistake', async test => {
+  for (const respond of [() => new Response('{}', { status: 500 }), () => new Response('{', { status: 200 }), () => new Response(JSON.stringify({ points: { total: 53 } }), { status: 200 }), () => new Response(JSON.stringify({}), { status: 200 })]) {
+    const cardHooks = hooks(), tailHooks = hooks(); test.after(() => { cardHooks.close(); tailHooks.close() })
+    let posts = 0
+    test.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') { posts++; const b = JSON.parse(String(init.body)); return new Response(JSON.stringify({ id: 'l', ...b }), { status: 200 }) }
+      return respond()
+    })
+    const tail = LessonRecallTail({ sessionId: 's', turn: { turn: 7, status: 'closed' }, seq: 90, t,
+      loadRecalls: async () => [{ id: 'l', key: '验', text: 'Read the result first.', turn: 7, recallSeq: 11 }], verdictConfirmed: () => {},
+    } as any) as any
+    child(tail, tailHooks); tailHooks.commit(); await flush(); await flush()
+    const card = child(tail, tailHooks).props.children[0]
+    const view = child(card, cardHooks); cardHooks.commit()
+    const buttons = elements(view).filter(e => e.type === 'button')
+    assert.ok(buttons.every(b => !b.props.disabled), 'a failed or malformed read leaves the card clickable')
+    buttons[1].props.onClick(); await flush(); await flush()
+    assert.equal(posts, 1, 'the owner can still judge when the score was unreadable')
+  }
 })
 
 test('a failed card keeps its original body for explicit retry and does not refresh scores early', async test => {
@@ -77,7 +140,10 @@ test('a failed card keeps its original body for explicit retry and does not refr
 test('a saved verdict cannot be scored again from the same card', async test => {
   const cardHooks = hooks(), tailHooks = hooks(); test.after(() => { cardHooks.close(); tailHooks.close() })
   let posts = 0
-  test.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => { posts++; return new Response(JSON.stringify({ id: 'l', ...JSON.parse(String(init?.body)) }), { status: 200 }) })
+  test.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+    if (init?.method !== 'POST') return new Response(JSON.stringify({ points: { total: 50, events: [] } }), { status: 200 })
+    posts++; return new Response(JSON.stringify({ id: 'l', ...JSON.parse(String(init?.body)) }), { status: 200 })
+  })
   const tail = LessonRecallTail({ sessionId: 's', turn: { turn: 9, status: 'closed' }, seq: 92, t,
     loadRecalls: async () => [{ id: 'l', key: '验', text: 'Read first.', turn: 9, recallSeq: 13 }], verdictConfirmed: () => {},
   } as any) as any
