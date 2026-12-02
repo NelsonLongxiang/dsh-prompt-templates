@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { loadDeliverySnapshot, scoreDelivery, createDeliveryLoader } from '../src/client/delivery-api.ts'
+import { DeliveryOperations, sendDeliveryScore } from '../src/client/delivery-action.ts'
+import { deliveryExperience, type DeliveryRecord, type DeliveryRequest, type DeliveryResult } from '../src/client/delivery-experience.ts'
+const base = '/__dsh_a2a/superagent'
+const row: DeliveryRecord = { deliverableId: 'd', ticketIds: ['d'], memberSession: 's', team: 'canvas/team', at: '2026-01-01T00:00:00Z', window: { start: '2026-01-01T00:00:00Z', end: '2026-01-01T00:01:00Z' }, result: 'Synthetic delivery', to: 'Owner', rework: 0 }
+const request: DeliveryRequest = { teamId: '', id: 'd', score: 4, reason: 'Synthetic reason', feedback: 'Synthetic feedback' }
+const scored = (body: DeliveryRequest): DeliveryRecord => ({ ...row, ownerScore: body.score, ownerReason: body.reason ?? '', feedback: body.feedback ?? '', scoredAt: '2026-01-02T00:00:00Z', scoredBy: 'browser-owner' })
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
+const ledger = (rows: readonly DeliveryRecord[] = []) => ({ ok: true, deliverables: rows, conflicts: [] })
+
+test('confirmed primary empty id is valid; a successful empty ledger is 50 and shared mounts coalesce', async t => {
+  const calls: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: unknown) => {
+    const path = String(url); calls.push(path)
+    if (path.endsWith('/teams')) return json({ teams: [{ id: '', primary: true, canvas: 'canvas/team' }] })
+    if (path === base + '?teamId=') return json({ settings: { canvas: 'canvas/team', router: 'router', members: ['s'] } })
+    assert.equal(path, base + '/deliverables?teamId='); return json(ledger())
+  })
+  const load = createDeliveryLoader(), a = load('s'), b = load('s')
+  assert.equal(a, b)
+  assert.equal((await a)?.total, 50); assert.equal((await b)?.teamId, ''); assert.equal(calls.length, 3)
+})
+test('unknown, remote-only or ambiguous membership never falls back to the primary team', async t => {
+  let mode = 'unknown', deliveries = 0
+  t.mock.method(globalThis, 'fetch', async (url: unknown) => {
+    const path = String(url)
+    if (path.endsWith('/teams')) return json({ teams: mode === 'remote' ? [{ id: 'remote:x', remote: true }] : [{ id: '', canvas: 'a' }, ...(mode === 'ambiguous' ? [{ id: '1234abcd', canvas: 'b' }] : [])] })
+    if (path.includes('/deliverables')) { deliveries++; return json(ledger()) }
+    return json({ settings: { canvas: path.endsWith('1234abcd') ? 'b' : 'a', router: 'r', members: mode === 'ambiguous' ? ['s'] : [] } })
+  })
+  for (mode of ['unknown', 'remote', 'ambiguous']) assert.equal(await loadDeliverySnapshot('s'), null)
+  assert.equal(deliveries, 0)
+})
+test('404, 503, network errors and unreadable or incomplete ledgers never become a default score', async t => {
+  for (const failure of [404, 503, 'network', '{', '{}', JSON.stringify({ ok: true, deliverables: [row, row], conflicts: [] })]) {
+    t.mock.method(globalThis, 'fetch', async (url: unknown) => {
+      const path = String(url)
+      if (path.endsWith('/teams')) return json({ teams: [{ id: '', canvas: 'canvas/team' }] })
+      if (!path.includes('/deliverables')) return json({ settings: { canvas: 'canvas/team', router: 's', members: [] } })
+      if (failure === 'network') throw new Error('offline')
+      return typeof failure === 'number' ? json({}, failure) : new Response(failure, { status: 200 })
+    })
+    assert.equal(await loadDeliverySnapshot('s'), null)
+  }
+})
+test('POST sends only the route fields and validates duplicate receipts; 200 business failure stays failure', async t => {
+  const bodies: Record<string, unknown>[] = []
+  let denied = false, legacy = false
+  t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
+    assert.equal(String(url), base + '/deliverables'); assert.equal(init?.method, 'POST')
+    const body = JSON.parse(String(init.body)); bodies.push(body)
+    return denied ? json({ ok: false, code: 'storage', error: 'unconfirmed' }) : json({ ok: true, duplicate: true, deliverable: { ...scored(body), ...(legacy ? { scoredBy: undefined } : {}) } })
+  })
+  const result = await scoreDelivery(request)
+  assert.equal(result.ok && result.duplicate, true)
+  assert.deepEqual(bodies[0], request); assert.equal('key' in bodies[0]!, false); assert.equal('ref' in bodies[0]!, false)
+  legacy = true
+  const old = await scoreDelivery(request)
+  assert.equal(old.ok && old.duplicate, true, 'a duplicate of an existing unattributed score is still a successful receipt')
+  if (old.ok) assert.equal(deliveryExperience([old.row]), 50, 'successful duplicate does not invent score attribution')
+  denied = true; assert.equal((await scoreDelivery(request)).ok, false)
+})
+test('gate failures preserve status/code and never claim success', async t => {
+  for (const [status, code] of [[401, 'owner-proof'], [403, 'owner-proof'], [403, 'owner-delegate-scope'], [503, 'owner-auth-unavailable']] as const) {
+    t.mock.method(globalThis, 'fetch', async () => json({ ok: false, code }, status))
+    const result = await scoreDelivery(request)
+    assert.equal(result.ok, false)
+    if (!result.ok) { assert.equal(result.status, status); assert.equal(result.code, code) }
+  }
+})
+test('retry reads back an identical committed result without another POST and refuses known concurrent changes', async t => {
+  let current = scored(request), posts = 0
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+    if (init?.method === 'POST') { posts++; return json({ ok: true, deliverable: current }) }
+    return json(ledger([current]))
+  })
+  const same = await sendDeliveryScore(request, row, true)
+  assert.equal(same.ok && same.duplicate, true); assert.equal(posts, 0)
+  current = { ...current, ownerScore: 1, ownerReason: 'A different owner update' }
+  const changed = await sendDeliveryScore(request, row, true)
+  assert.equal(changed.ok, false); if (!changed.ok) assert.equal(changed.code, 'changed')
+  assert.equal(posts, 0)
+})
+test('operations survive tail remounts, freeze failed requests, lock saved cards and allow explicit editing', async () => {
+  let release!: (result: DeliveryResult) => void, writes = 0, notices = 0
+  const ops = new DeliveryOperations(() => { notices++ }, async () => { writes++; return new Promise(resolve => { release = resolve }) })
+  const first = ops.submit(request, row, false)
+  assert.equal(ops.submit({ ...request, score: 1 }, row, false), first)
+  assert.equal(ops.resume('', 'd'), first)
+  await Promise.resolve(); assert.equal(writes, 1)
+  release({ ok: false, code: 'unconfirmed', message: 'lost' }); await first.job
+  assert.equal(ops.submit({ ...request, score: 1 }, row, true), first)
+  const retry = ops.retry('', 'd')!; assert.deepEqual(retry.request, request); assert.equal(ops.retry('', 'd'), retry)
+  await Promise.resolve(); release({ ok: true, row: scored(request), duplicate: true }); await retry.job
+  assert.equal(notices, 1); assert.equal(ops.submit(request, row, false), retry)
+  const edit = ops.submit({ ...request, score: 2 }, scored(request), true)
+  await Promise.resolve(); release({ ok: true, row: scored({ ...request, score: 2 }), duplicate: false }); await edit.job
+  assert.equal(writes, 3); assert.equal(notices, 2)
+})

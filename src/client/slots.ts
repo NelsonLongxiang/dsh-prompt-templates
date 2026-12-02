@@ -8,7 +8,16 @@
  * entry carries the panel toggle plus that target attachment.
  */
 
-import type { TurnLocation } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { ConversationTimelineSnapshot, ConversationViewSnapshotMap, TurnLocation } from '@deepseek-ai/dsh-client-ui-conversation/client'
+
+type CompatibleChatSnapshot<Views> = Views extends { chat: infer Snapshot } ? Snapshot : { readonly timeline: ConversationTimelineSnapshot }
+
+// Pinned peers omit ui-chat's type entry. Read only its existing public timeline, without importing its runtime.
+declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
+  interface ConversationViewSnapshotStore {
+    get(target: 'chat'): CompatibleChatSnapshot<ConversationViewSnapshotMap> | undefined
+  }
+}
 
 // The pinned type package predates this existing host slot (slot-catalog.ts); no runtime declaration is added.
 declare module '@deepseek-ai/dsh-client-ui-slots' {

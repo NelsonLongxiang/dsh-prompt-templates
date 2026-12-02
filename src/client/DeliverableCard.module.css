@@ -1,0 +1,6 @@
+.card { padding: 10px 12px; margin-block: 6px; border: 1px solid var(--dsw-alias-border-inverted); border-radius: 8px; overflow-wrap: anywhere; }
+.field { display: flex; flex-direction: column; gap: 4px; margin-block: 6px; }
+.field textarea { font: inherit; color: inherit; background: transparent; border: 1px solid var(--dsw-alias-border-inverted); border-radius: 4px; min-block-size: 2.5em; padding: 4px; resize: vertical; }
+.ratings { display: flex; flex-wrap: wrap; gap: 8px; }
+.card button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--dsw-alias-border-inverted); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+.card button:disabled { opacity: .55; cursor: default; }

@@ -45,6 +45,8 @@ import { PromptPanel } from './Panel.tsx'
 import { PanelButton } from './PanelButton.tsx'
 import { RsiDock, RsiRight, type RsiBadgeFace } from './RsiBadge.tsx'
 import { LessonRecallTail, type LessonRecallFace } from './LessonRecallCard.tsx'
+import { DeliveryTail } from './DeliveryExperience.tsx'
+import { createDeliveryFace } from './delivery-client.ts'
 import { RsiRefresh } from './lesson-verdict.ts'
 import { createLessonRecallLoader } from './lesson-recalls.ts'
 import { LessonKnot, type LessonKnotFace } from './LessonKnot.tsx'
@@ -230,7 +232,9 @@ export function apply(ctx: ClientContext): void {
   }, PanelButton))
 
   const rsiRefresh = new RsiRefresh()
+  const delivery = createDeliveryFace(rsiRefresh)
   const scoreFace: RsiBadgeFace = {
+    delivery,
     subscribeScore: (sessionId, refresh) => rsiRefresh.subscribe(changed => { if (changed === sessionId) refresh() }),
   }
   const recallFace: LessonRecallFace = {
@@ -241,6 +245,10 @@ export function apply(ctx: ClientContext): void {
     name: 'conversation.chat.turnTail', id: 'prompt-templates-lesson-recall', order: 30, locale: NS,
     inject: () => recallFace,
   }, LessonRecallTail))
+  ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+    name: 'conversation.chat.turnTail', id: 'prompt-templates-deliveries', order: 40, locale: NS,
+    inject: () => ({ delivery }),
+  }, DeliveryTail))
   ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
     name: 'conversation.input.right', id: 'prompt-templates-rsi-score', order: 11, locale: NS,
     inject: () => scoreFace,
