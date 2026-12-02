@@ -55,7 +55,7 @@ import { registerEvidenceReady } from './evidence-ready.ts'
 import { registerSelfCheck } from './self-check.ts'
 import { registerWorkshopSync } from './workshop-sync-host.ts'
 import { DEFAULT_WORKSHOP_SYNC, type WorkshopSyncConfig } from './workshop-sync.ts'
-import { BUILTIN_LESSON_TYPES, DEFAULT_LESSONS_CONFIG, attachVerdict, decideLessonType, lessonChurn, lessonsOf, openCardRound, pinLesson, registerLessons, type LessonsConfig } from './lessons.ts'
+import { BUILTIN_LESSON_TYPES, DEFAULT_LESSONS_CONFIG, attachVerdict, decideLessonType, lessonChurn, lessonsOf, openCardRound, pinLesson, registerLessons, settleGraduations, type LessonsConfig } from './lessons.ts'
 import { replayPoints } from './points.ts'
 import { browserOwnerProof } from './owner-proof.ts'
 
@@ -419,7 +419,9 @@ async function handle(
         const types = [...BUILTIN_LESSON_TYPES.map(t => ({ name: t.name, description: t.description, builtin: true, status: 'approved' })),
           ...store.lessons.types(sessionId).map(t => ({ name: t.name, description: t.description, builtin: false, status: t.status, proposed_at: t.proposed_at, decided_at: t.decided_at }))]
         // §5.17: the session's RSI score, replayed from every point event (not only the log window below).
-        const points = replayPoints(store.lessons.pointEvents(sessionId))
+        // Graduation is deferred: what the lessons have earned by now is recorded first, in one transaction,
+        // and the score is replayed after it — so the read shows the graduation it caused.
+        const points = store.transaction(() => { settleGraduations(store, sessionId); return replayPoints(store.lessons.pointEvents(sessionId)) })
         return json(res, 200, { schema: SCHEMA_VERSION, items, types, cards: store.lessons.cardStats(sessionId), points, log: store.lessons.log(sessionId, Number(url.searchParams.get('limit') ?? 100)) })
       }
       // Phase 2: the owner pins a lesson; it is loaded at the session's next start, resume or compaction.

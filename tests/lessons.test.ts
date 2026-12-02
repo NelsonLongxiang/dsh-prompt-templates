@@ -20,6 +20,7 @@ import type { LessonsConfig, LessonState } from '../src/lessons.ts'
 import { lessonToolsMissing } from '../src/inject.ts'
 import { TemplateStore } from '../src/store.ts'
 import { encodePointEvent, replayPoints } from '../src/points.ts'
+import { settleGraduations } from '../src/lessons.ts'
 
 const S = 'sess-1'
 const TYPES = ['收', '放', '找', '落', '验', '记', '续']
@@ -378,6 +379,12 @@ async function withHost(config: Record<string, unknown>, fn: (ctx: Context, rout
 }
 
 const agentOf = (sessionId: string): unknown => ({ session: { header: { id: sessionId }, snapshotEvents: () => [] } })
+
+// A second handle on the test database, to settle graduation as a read fourteen (or twenty) days later would.
+const laterStore = (dir: string): { store: TemplateStore; settle: (sessionId: string, days: number) => void } => {
+  const store = new TemplateStore(join(dir, 'db.sqlite3'))
+  return { store, settle: (sessionId, days) => settleGraduations(store, sessionId, new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString()) }
+}
 
 async function result(ctx: Context, callId: string, command: string, isError = false): Promise<void> {
   const exec = { callId, rootCallId: callId, name: 'bash', arguments: { command }, agent: agentOf(S), signal: new AbortController().signal }
@@ -911,35 +918,54 @@ test('host (§5.17 S2): the browser owner verdict records its point event in the
   })
 })
 
-test('host (§5.17 S2): three owner passes in a row graduate the lesson once (+10); a fail between them holds it back', async () => {
-  await withHost({ lessons: { enabled: true } }, async (ctx, route, tools) => {
+test('host (§5.17 S2): three owner passes graduate the lesson once, on the first read fourteen quiet days after the third; a fail between them holds it back', async () => {
+  await withHost({ lessons: { enabled: true } }, async (ctx, route, tools, dir) => {
     await result(ctx, 'c1', 'make test', true)
     const written = await tools.get('lesson_write')?.execute({ text: '当评审测试改动时，先看测试数有没有突降。', type: '找' }, { agent: agentOf(S) })
     const id = String(written?.['id'])
     const post = (verdict: 'pass' | 'fail', ref: string) => request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict, ref })
+    const points = async () => (await request(route, `${BASE}/lessons?session_id=${S}`)).body.points
+    const graduates = (p: { events: Array<{ kind: string }> }): number => p.events.filter(e => e.kind === 'graduate').length
     await post('pass', 'PR #1'); await post('pass', 'PR #2')
-    assert.equal((await request(route, `${BASE}/lessons?session_id=${S}`)).body.points.total, 56, 'two passes: 50 + 3 + 3, not yet graduated')
+    let p = await points()
+    assert.equal(graduates(p), 0, 'two passes: not three')
+    assert.equal(p.total, 56)
     await post('pass', 'PR #3')
-    const graduated = (await request(route, `${BASE}/lessons?session_id=${S}`)).body.points
-    assert.equal(graduated.total, 69, 'third pass: +3, then graduation +10')
-    assert.equal(graduated.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 1)
+    p = await points()
+    assert.equal(graduates(p), 0, 'the third pass alone does not graduate: the fortnight has not passed')
+    assert.equal(p.total, 59, '50 + 3 x 3')
     await post('pass', 'PR #4')
-    assert.equal((await request(route, `${BASE}/lessons?session_id=${S}`)).body.points.total, 72, 'graduates once: a fourth pass is +3 only')
+    p = await points()
+    assert.equal(graduates(p), 0, 'a fourth pass is +3 and keeps the streak; still not fourteen days')
+    assert.equal(p.total, 62)
+    // Fourteen days later the next read settles it: one event, +10, and the score shows it in that same response.
+    const later = laterStore(dir)
+    try { later.settle(S, 14) } finally { later.store.close() }
+    p = await points()
+    assert.equal(graduates(p), 1, 'graduated once, on the read')
+    assert.equal(p.total, 72, '62 + 10')
+    assert.equal(p.events.find(e => e.kind === 'graduate')?.ref, id, 'the graduate event names the lesson')
+    await post('pass', 'PR #5')
+    p = await points()
+    assert.equal(graduates(p), 1, 'graduates once: a later pass is +3 only')
+    assert.equal(p.total, 75)
   })
-  await withHost({ lessons: { enabled: true } }, async (ctx, route, tools) => {
+  await withHost({ lessons: { enabled: true } }, async (ctx, route, tools, dir) => {
     await result(ctx, 'c1', 'make test', true)
     const written = await tools.get('lesson_write')?.execute({ text: '当评审测试改动时，先看测试数有没有突降。', type: '找' }, { agent: agentOf(S) })
     const id = String(written?.['id'])
     const post = (verdict: 'pass' | 'fail', ref: string) => request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict, ref })
     await post('pass', 'PR #1'); await post('fail', 'CI 9'); await post('pass', 'PR #2'); await post('pass', 'PR #3')
+    const later = laterStore(dir)
+    try { later.settle(S, 14) } finally { later.store.close() }
     const points = (await request(route, `${BASE}/lessons?session_id=${S}`)).body.points
     assert.equal(points.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 0, 'a fail between passes breaks the streak')
     assert.equal(points.total, 50 + 3 - 5 + 3 + 3)
   })
 })
 
-test('host (§5.17 S2, review B5): graduation is the lesson own — the third pass graduates it, another lesson passes do not', async () => {
-  await withHost({ lessons: { enabled: true } }, async (ctx, route, tools) => {
+test('host (§5.17 S2, review B5): graduation is the lesson own — each graduates on its own three, separately', async () => {
+  await withHost({ lessons: { enabled: true } }, async (ctx, route, tools, dir) => {
     await result(ctx, 'c1', 'make test', true)
     const a = String((await tools.get('lesson_write')?.execute({ text: '当评审测试改动时，先看测试数有没有突降。', type: '找' }, { agent: agentOf(S) }))?.['id'])
     await result(ctx, 'c2', 'make lint', true)
@@ -947,22 +973,26 @@ test('host (§5.17 S2, review B5): graduation is the lesson own — the third pa
     assert.notEqual(a, b)
     const post = (id: string, verdict: 'pass' | 'fail', ref: string) => request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict, ref })
     const points = async () => (await request(route, `${BASE}/lessons?session_id=${S}`)).body.points
+    const graduates = (p: { events: Array<{ kind: string; ref: string | null }> }): string[] => p.events.filter(e => e.kind === 'graduate').map(e => e.ref ?? '')
     // Two passes on a and two on b: neither has three of its own; the session already has four.
     await post(a, 'pass', 'A1'); await post(a, 'pass', 'A2'); await post(b, 'pass', 'B1'); await post(b, 'pass', 'B2')
     let p = await points()
-    assert.equal(p.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 0, 'no lesson has its own three yet')
+    assert.deepEqual(graduates(p), [], 'no lesson has its own three yet')
     assert.equal(p.total, 62, '50 + 2x3 + 2x3')
-    // The third pass on a graduates a — now, not on a fourth.
     await post(a, 'pass', 'A3')
-    p = await points()
-    assert.equal(p.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 1, 'a graduates on its own third pass')
-    assert.equal(p.total, 75, '62 + 3 + 10')
-    assert.equal(p.events.filter((e: { kind: string }) => e.kind === 'graduate')[0].ref, a, 'the graduate event names a')
-    // b still has only two of its own; a session-wide count would have graduated it long ago.
-    await post(b, 'pass', 'B3')
-    p = await points()
-    assert.equal(p.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 2, 'b graduates on its own third pass, separately')
-    assert.equal(p.total, 88, '75 + 3 + 10')
+    const later = laterStore(dir)
+    try {
+      // a has its three and the fortnight has passed: it graduates. b has two: it does not.
+      later.settle(S, 14)
+      p = await points()
+      assert.deepEqual(graduates(p), [a], 'a graduates on its own three; b does not')
+      assert.equal(p.total, 75, '62 + 3 + 10')
+      await post(b, 'pass', 'B3')
+      later.settle(S, 28)
+      p = await points()
+      assert.deepEqual(graduates(p), [a, b], 'b graduates on its own three, separately, and a is not repeated')
+      assert.equal(p.total, 88, '75 + 3 + 10')
+    } finally { later.store.close() }
   })
 })
 
