@@ -17,7 +17,7 @@ export interface BrowserOwnerConnection {
   admit(request: Pick<IncomingMessage, 'headers'>): { readonly peer: { readonly id: string } } | { readonly rejection: 401 | 403 }
 }
 
-export type OwnerProof = { readonly ok: true } | {
+export type OwnerProof = { readonly ok: true; readonly peer: { readonly id: string } } | {
   readonly ok: false
   readonly status: 401 | 403 | 503
   readonly code: 'owner-proof' | 'owner-auth-unavailable'
@@ -47,7 +47,7 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     }
     if (typeof admission.peer?.id !== 'string' || admission.peer.id === '') return unavailable()
     if (admission.peer.id !== host.browserPeer.id) return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' }
-    return { ok: true }
+    return { ok: true, peer: { id: admission.peer.id } }
   } catch {
     // A disposed provider must not authorize the write, and its error may carry request details.
     return unavailable()

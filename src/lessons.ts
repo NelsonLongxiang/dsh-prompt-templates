@@ -357,9 +357,10 @@ export class LessonStore {
 
   /** Append one log row; returns its seq so a later row can point back at it. */
   record(row: Omit<LessonLogRow, 'seq' | 'at'>): number {
-    this.#db.prepare(`INSERT INTO lesson_log (session_id, kind, template_id, turn, origin, origin_ref, content_sha256, at)
+    const result = this.#db.prepare(`INSERT INTO lesson_log (session_id, kind, template_id, turn, origin, origin_ref, content_sha256, at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(row.session_id, row.kind, row.template_id, row.turn, row.origin, row.origin_ref, row.content_sha256, new Date().toISOString()).lastInsertRowid)
+      .run(row.session_id, row.kind, row.template_id, row.turn, row.origin, row.origin_ref, row.content_sha256, new Date().toISOString())
+    return Number(result.lastInsertRowid)
   }
 
   log(sessionId: string, limit = 100): LessonLogRow[] {
@@ -367,9 +368,12 @@ export class LessonStore {
       .all(sessionId, Math.max(1, Math.min(500, Math.trunc(limit)))) as unknown as LessonLogRow[]
   }
 
-  /** §5.17: the session's point events, oldest first. Every row of the kind, not only the last `limit` log rows: the score is replayed from all of them. */
-  pointEvents(sessionId: string): Array<{ origin: string | null; at: string }> {
-    return this.#db.prepare("SELECT origin, at FROM lesson_log WHERE session_id = ? AND kind = 'point-event' ORDER BY seq").all(sessionId) as Array<{ origin: string | null; at: string }>
+  /** §5.17: the session's point events, oldest first — every row of the kind, not only the last `limit` log rows, so the score is replayed from all of them. With `templateId`, only that lesson's (graduation is per lesson). */
+  pointEvents(sessionId: string, templateId?: string): Array<{ origin: string | null; at: string }> {
+    return templateId === undefined
+      ? this.#db.prepare("SELECT origin, at FROM lesson_log WHERE session_id = ? AND kind = 'point-event' ORDER BY seq").all(sessionId) as Array<{ origin: string | null; at: string }>
+      : this.#db.prepare("SELECT origin, at FROM lesson_log WHERE session_id = ? AND template_id = ? AND kind = 'point-event' ORDER BY seq").all(sessionId, templateId) as Array<{ origin: string | null; at: string }>
+  }
   }
 
   lastPromptTurn(sessionId: string): number | undefined {
@@ -784,7 +788,7 @@ type VerdictResult = { ok: true; id: string; round: number | null; verdict: Verd
  * misses a round, and the session has no tool to write one (the verdict comes from someone other than the session being
  * judged). §5.16: the lesson need not have been recalled; the verdict names its latest recall round when there is one.
  */
-export function attachVerdict(store: TemplateStore, templateId: string, verdict: unknown, ref: unknown, key?: unknown): VerdictResult {
+export function attachVerdict(store: TemplateStore, templateId: string, verdict: unknown, ref: unknown, key?: unknown, operator?: string): VerdictResult {
   if (verdict !== 'pass' && verdict !== 'fail') return { ok: false, code: 'bad-request', error: 'verdict must be pass or fail' }
   const text = typeof ref === 'string' ? oneLineText(ref) : ''
   const n = [...text].length
@@ -792,24 +796,31 @@ export function attachVerdict(store: TemplateStore, templateId: string, verdict:
   const cue = store.lessons.cue(templateId)
   if (cue === undefined || !lessonsOf(store, cue.session_id).some(l => l.id === templateId)) return { ok: false, code: 'not-found', error: 'no such lesson of a session' }
   const round = store.lessons.latestRecall(templateId)
-  // §5.17: the verdict carries points. Condition 3: a client idempotency key already seen in this session replays
-  // the first result and writes nothing. Without one, the event rides the verdict row's own seq.
-  const history = replayPoints(store.lessons.pointEvents(cue.session_id)).events
-  const idempotencyKey = typeof key === 'string' && key !== '' ? key : undefined
-  if (idempotencyKey !== undefined) {
-    const seen = history.find(event => event.idempotencyKey === idempotencyKey)
-    // Same key, same body: replay the first result and write nothing. Same key, different body: a conflict (409), nothing written.
-    if (seen !== undefined && seen.kind === verdict && seen.ref === text) return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: true }
-    if (seen !== undefined) return { ok: false, code: 'conflict', error: `idempotency key ${idempotencyKey} was already used for a different verdict` }
-  }
-  }
-  const seq = store.lessons.record({ session_id: cue.session_id, kind: 'round-verdict', template_id: templateId, turn: null, origin: `${verdict}:${text}`, origin_ref: round === undefined ? null : String(round.seq), content_sha256: null })
-  store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent(verdict, text, idempotencyKey ?? `verdict-${String(seq)}`), origin_ref: `verdict:${String(seq)}`, content_sha256: null })
-  // Graduation (once): three owner passes in a row, no recurrence in 14 days, judged on the history before this pass.
-  if (verdict === 'pass' && graduatesOnPass(history, new Date().toISOString())) {
-    store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent('graduate', templateId, `graduate-${String(seq)}`), origin_ref: `verdict:${String(seq)}`, content_sha256: null })
-  }
-  return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: false }
+  // §5.17 conditions 3, 5, 6, 7: the key check and both writes run inside one IMMEDIATE transaction over the plugin
+  // file, so a verdict row never stands without its point event (or the reverse), and two connections racing the
+  // same key serialize: the second reads the first's event and replays or conflicts instead of scoring twice.
+  return store.transaction((): VerdictResult => {
+    const history = replayPoints(store.lessons.pointEvents(cue.session_id)).events
+    const idempotencyKey = typeof key === 'string' && key !== '' ? key : undefined
+    if (idempotencyKey !== undefined) {
+      const seen = history.find(event => event.idempotencyKey === idempotencyKey)
+      // Same key, same body: replay the first result and write nothing. Same key, different body: a conflict (409), nothing written.
+      if (seen !== undefined && seen.kind === verdict && seen.ref === text) return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: true }
+      if (seen !== undefined) return { ok: false, code: 'conflict', error: `idempotency key ${idempotencyKey} was already used for a different verdict` }
+    }
+    const seq = store.lessons.record({ session_id: cue.session_id, kind: 'round-verdict', template_id: templateId, turn: null, origin: `${verdict}:${text}`, origin_ref: round === undefined ? null : String(round.seq), content_sha256: null })
+    const auditRef = `verdict:${String(seq)}` + (operator === undefined ? '' : `;by=${oneLineText(operator)}`)
+    store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent(verdict, text, idempotencyKey ?? `verdict-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
+    // Graduation is this lesson's, not the session's: its own events so far plus the pass just recorded. Once.
+    if (verdict === 'pass') {
+      const mine = replayPoints(store.lessons.pointEvents(cue.session_id, templateId)).events
+      const now = new Date().toISOString()
+      if (graduatesOnPass(mine, now)) {
+        store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent('graduate', templateId, `graduate-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
+      }
+    }
+    return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: false }
+  })
 }
 
 /** Similarity of two lesson texts: Dice coefficient over character bigrams, ignoring whitespace and punctuation. */

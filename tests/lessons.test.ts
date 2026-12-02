@@ -359,13 +359,14 @@ async function request(route: Route, url: string, method = 'GET', payload?: unkn
   })
 }
 
-async function withHost(config: Record<string, unknown>, fn: (ctx: Context, route: Route, tools: Map<string, Tool>, dir: string) => Promise<void>): Promise<void> {
+async function withHost(config: Record<string, unknown>, fn: (ctx: Context, route: Route, tools: Map<string, Tool>, dir: string) => Promise<void>, connection: unknown = OWNER_CONNECTION): Promise<void> {
   const dir = createTestDirectory('pt-lessons-host-')
   const ctx = new Context()
   const routes: Route[] = []
   const tools = new Map<string, Tool>()
   ctx.provide('webServer', { register(route: Route) { routes.push(route); return () => {} } })
   ctx.provide('tools' as never, { register: (tool: { name: string }) => { tools.set(tool.name, tool as never) } } as never)
+  ctx.provide('connection' as never, connection as never)
   const fiber = await ctx.plugin(host, { ...config, dbPath: join(dir, 'db.sqlite3') })
   try {
     assert.ok(routes[0])
@@ -491,7 +492,6 @@ test('host (§5.17): GET /lessons carries the session RSI score — 50 with no p
     assert.equal(legacy.verdicts.pass, 1, 'the legacy verdict still counts as a verdict')
     assert.deepEqual(legacy.points, { total: 50, events: [] }, 'a round-verdict row is not a point event')
   })
-})
 })
 
 test('host (§5.17): point events are replayed from the whole log, not the log window; a replayed key counts once', async () => {
@@ -937,4 +937,52 @@ test('host (§5.17 S2): three owner passes in a row graduate the lesson once (+1
     assert.equal(points.total, 50 + 3 - 5 + 3 + 3)
   })
 })
+
+test('host (§5.17 S2, review B5): graduation is the lesson own — the third pass graduates it, another lesson passes do not', async () => {
+  await withHost({ lessons: { enabled: true } }, async (ctx, route, tools) => {
+    await result(ctx, 'c1', 'make test', true)
+    const a = String((await tools.get('lesson_write')?.execute({ text: '当评审测试改动时，先看测试数有没有突降。', type: '找' }, { agent: agentOf(S) }))?.['id'])
+    await result(ctx, 'c2', 'make lint', true)
+    const b = String((await tools.get('lesson_write')?.execute({ text: '改完接口先 grep 调用方。', type: '落' }, { agent: agentOf(S) }))?.['id'])
+    assert.notEqual(a, b)
+    const post = (id: string, verdict: 'pass' | 'fail', ref: string) => request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict, ref })
+    const points = async () => (await request(route, `${BASE}/lessons?session_id=${S}`)).body.points
+    // Two passes on a and two on b: neither has three of its own; the session already has four.
+    await post(a, 'pass', 'A1'); await post(a, 'pass', 'A2'); await post(b, 'pass', 'B1'); await post(b, 'pass', 'B2')
+    let p = await points()
+    assert.equal(p.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 0, 'no lesson has its own three yet')
+    assert.equal(p.total, 62, '50 + 2x3 + 2x3')
+    // The third pass on a graduates a — now, not on a fourth.
+    await post(a, 'pass', 'A3')
+    p = await points()
+    assert.equal(p.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 1, 'a graduates on its own third pass')
+    assert.equal(p.total, 75, '62 + 3 + 10')
+    assert.equal(p.events.filter((e: { kind: string }) => e.kind === 'graduate')[0].ref, a, 'the graduate event names a')
+    // b still has only two of its own; a session-wide count would have graduated it long ago.
+    await post(b, 'pass', 'B3')
+    p = await points()
+    assert.equal(p.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 2, 'b graduates on its own third pass, separately')
+    assert.equal(p.total, 88, '75 + 3 + 10')
+  })
+})
+
+test('host (§5.17 S2, review B4): a verdict row and its point event are written together — the log never shows one without the other', async () => {
+  await withHost({ lessons: { enabled: true } }, async (ctx, route, tools, dir) => {
+    await result(ctx, 'c1', 'make test', true)
+    const id = String((await tools.get('lesson_write')?.execute({ text: '当评审测试改动时，先看测试数有没有突降。', type: '找' }, { agent: agentOf(S) }))?.['id'])
+    assert.equal((await request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict: 'pass', ref: 'PR #1' })).status, 200)
+    // Read the plugin's file directly: every verdict row written here is followed by a point event that points back at it,
+    // and that event records who did it (condition 5: the operator).
+    const db = new DatabaseSync(join(dir, 'db.sqlite3'), { readOnly: true })
+    try {
+      const rows = db.prepare("SELECT seq, kind, origin_ref FROM lesson_log WHERE session_id = ? AND kind IN ('round-verdict','point-event') ORDER BY seq").all(S) as Array<{ seq: number, kind: string, origin_ref: string | null }>
+      const verdictSeqs = rows.filter(r => r.kind === 'round-verdict').map(r => Number(r.seq))
+      const backRefs = rows.filter(r => r.kind === 'point-event').map(r => ({ seq: Number(String(r.origin_ref).replace(/^verdict:(\d+).*$/, '$1')), ref: String(r.origin_ref) }))
+      assert.ok(verdictSeqs.length >= 1)
+      for (const seq of verdictSeqs) assert.ok(backRefs.some(b => b.seq === seq), `verdict ${seq} has its point event`)
+      assert.ok(backRefs.every(b => /;by=browser-owner$/.test(b.ref)), 'each point event records the verified operator')
+    } finally { db.close() }
+  })
+})
+
 

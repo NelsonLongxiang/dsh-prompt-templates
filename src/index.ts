@@ -280,7 +280,7 @@ export function apply(ctx: Context, config: Config): void {
           const agents = registry?.list?.()
           return agents ? { running: agents.filter(a => a.status === 'running').length, live: agents.length } : { running: null, live: null }
         } catch { return { running: null, live: null } }
-      }, previewSystem, workshop.status) },
+      }, previewSystem, workshop.status, () => { try { return ctx.get('connection') } catch { return undefined } }) },
     }), 'prompt-templates: api routes')
   }
   registerRoutes()
@@ -298,12 +298,10 @@ export function apply(ctx: Context, config: Config): void {
  * service then admits the unchanged request; only its browser-owner Peer passes, never an API Peer. A missing,
  * older or failing service fails closed (503): there is no unauthenticated fallback.
  */
-function requireBrowserOwner(req: { headers: Record<string, string | string[] | undefined> }): { ok: true } | { ok: false; status: 401 | 403 | 503; code: 'owner-proof' | 'owner-auth-unavailable'; error: string } {
+function requireBrowserOwner(req: { headers: Record<string, string | string[] | undefined> }, connection: () => unknown}): { ok: true; peer: { id: string } } | { ok: false; status: 401 | 403 | 503; code: 'owner-proof' | 'owner-auth-unavailable'; error: string } {
   const site = req.headers['sec-fetch-site']
   if (site !== 'same-origin' && site !== 'none') return { ok: false, status: 403, code: 'owner-proof', error: '此请求不是同源发起，未执行操作。' }
-  let connection: unknown
-  try { connection = ctx.get('connection') } catch { return { ok: false, status: 503, code: 'owner-auth-unavailable', error: '当前 DSH 的浏览器主人鉴权服务不可用，未执行操作；请升级或恢复宿主鉴权服务后重试。' } }
-  return browserOwnerProof(connection, req)
+  try { return browserOwnerProof(connection(), req) } catch { return { ok: false, status: 503, code: 'owner-auth-unavailable', error: '当前 DSH 的浏览器主人鉴权服务不可用，未执行操作；请升级或恢复宿主鉴权服务后重试。' } }
 }
 
 /** Dispatch one API request against the template store. */
@@ -319,6 +317,7 @@ async function handle(
   systemImpact?: () => { running: number | null; live: number | null },
   systemPreview?: (sessionId: string) => SystemPromptPreview,
   workshopStatus?: ReturnType<typeof registerWorkshopSync>['status'],
+  connection: () => unknown = () => undefined,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://x')
   const segments = url.pathname.split('/').filter(part => part !== '')
@@ -434,11 +433,11 @@ async function handle(
       }
       // B3b (§5.16) + §5.17 permission face: the owner attaches an external verdict, and with it a point event.
       // Gate first (conditions 1, 2, 7): same-origin, then the host's browser owner; any failure writes nothing.
-      const proof = requireBrowserOwner(req)
+      const proof = requireBrowserOwner(req, connection)
       if (!proof.ok) return json(res, proof.status, errorBody(proof.code, proof.error))
       if (lessonId !== undefined && rest.length === 2 && rest[1] === 'verdict' && method === 'POST') {
         const body = await readJson(req)
-        const result = attachVerdict(client(), decodeURIComponent(lessonId), body['verdict'], body['ref'])
+        const result = attachVerdict(client(), decodeURIComponent(lessonId), body['verdict'], body['ref'], body['key'], proof.peer.id)
         if (!result.ok) return json(res, result.code === 'not-found' ? 404 : result.code === 'conflict' ? 409 : 400, errorBody(result.code, result.error))
         return json(res, 200, result)
       }
