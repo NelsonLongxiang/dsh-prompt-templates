@@ -325,15 +325,18 @@ async function ensureClientLoader(): Promise<void> {
   if (pending instanceof Promise) await pending
 }
 
-test('client plugin loads against declared 0.2 slots, locale, and the sidebar tab registry', async () => {
+test('client plugin loads against pinned slots plus documented turnTail, locale, and sidebar tabs', async () => {
   await ensureClientLoader()
   const client = await import('../src/client/index.ts')
   const specs = Object.fromEntries(
     Object.entries(PEER_SLOTS).map(([slot, file]) => [slot, peerSlotSpec(file, slot)]),
   ) as Record<string, { kind: string, scope: string }>
 
+  // S3b: current slot-catalog and ui-chat declare this list/session slot; the pinned type package predates it.
+  specs['conversation.chat.turnTail'] = { kind: 'list', scope: 'session' }
   const core = new SlotCore()
   core.register({ name: 'root', children: specs }, () => null)
+  core.register({ name: 'conversation.chat.turnTail', id: 'host-existing' }, () => null)
   const slots = {
     inject(key: string, callback: () => unknown) {
       if (core.specDynamic(key) === undefined) {
@@ -420,11 +423,22 @@ test('client plugin loads against declared 0.2 slots, locale, and the sidebar ta
     assert.equal(live.getSnapshot().open, true)
     assert.equal(live.getSnapshot().everOpened, true)
 
+    const tails = core.entries('conversation.chat.turnTail')
+    assert.deepEqual(tails.map(entry => entry.options.id).sort(), ['host-existing', 'prompt-templates-lesson-recall'])
+    const recall = tails.find(entry => entry.options.id === 'prompt-templates-lesson-recall')?.inject?.() as { loadRecalls: unknown; verdictConfirmed: (id: string) => void }
+    assert.equal(typeof recall.loadRecalls, 'function')
+    assert.throws(() => slots.inject('not-a-declared-slot', () => undefined), /not declared/)
     const composer = core.entries('conversation.input.right')
     // The panel button and (S3a) the session RSI badge share the composer's right slot; the badge also has a dock twin
     // for narrow composers, and the plugin picks one of the two by width.
     assert.deepEqual(composer.map(entry => entry.options.id).sort(), ['prompt-templates', 'prompt-templates-rsi-score'])
     assert.deepEqual(core.entries('conversation.input.dock').map(entry => entry.options.id), ['prompt-templates-rsi-score'])
+    const score = composer.find(entry => entry.options.id === 'prompt-templates-rsi-score')?.inject?.() as { subscribeScore: (id: string, cb: () => void) => () => void }
+    let reloads = 0
+    const stopScore = score.subscribeScore('visible', () => { reloads++ })
+    recall.verdictConfirmed('other'); assert.equal(reloads, 0)
+    recall.verdictConfirmed('visible'); assert.equal(reloads, 1, 'the tail and badge share the apply-owned invalidator')
+    stopScore(); recall.verdictConfirmed('visible'); assert.equal(reloads, 1)
     const button = composer.find(entry => entry.options.id === 'prompt-templates')
     const toggle = button?.inject?.() as { toggle: () => void, attachSession: (id: string) => void }
     toggle.attachSession('sess-contract')

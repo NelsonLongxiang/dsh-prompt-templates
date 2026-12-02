@@ -1,0 +1,5 @@
+.card { margin-block: 8px; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-inverted); border-radius: 8px; color: var(--dsw-alias-label-primary); }
+.text { margin-block: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.actions button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--dsw-alias-border-inverted); border-radius: 6px; padding: 4px 8px; cursor: pointer; }
+.actions button:disabled { opacity: .55; cursor: default; }

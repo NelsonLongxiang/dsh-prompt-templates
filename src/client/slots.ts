@@ -8,6 +8,15 @@
  * entry carries the panel toggle plus that target attachment.
  */
 
+import type { TurnLocation } from '@deepseek-ai/dsh-client-ui-conversation/client'
+
+// The pinned type package predates this existing host slot (slot-catalog.ts); no runtime declaration is added.
+declare module '@deepseek-ai/dsh-client-ui-slots' {
+  interface SlotMap {
+    'conversation.chat.turnTail': { kind: 'list'; scope: 'session'; owner: { turn: TurnLocation; seq: number; openFile: (path: string) => void } }
+  }
+}
+
 import type { LibrarySelection } from './library-state.ts'
 import type { EventEpisodeWire, EventPolicyPatch, EventPolicyWire, TemplateActionResult } from './api.ts'
 import type { CategoryView, InjectionHistoryEntry, InjectionStatusView, TemplateInjectMode, TemplateView } from '../types.ts'
