@@ -93,3 +93,41 @@ test('a failed card keeps its original body for explicit retry and does not refr
   assert.ok(retry); retry.props.onClick(); retry.props.onClick(); await flush()
   assert.equal(bodies.length, 2); assert.deepEqual(bodies[0], bodies[1]); assert.equal(confirmed, 1)
 })
+
+test('a saved verdict cannot be scored again from the same card', async test => {
+  const cardHooks = hooks(), tailHooks = hooks(); test.after(() => { cardHooks.close(); tailHooks.close() })
+  let posts = 0
+  test.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => { posts++; return new Response(JSON.stringify({ id: 'l', ...JSON.parse(String(init?.body)) }), { status: 200 }) })
+  const tail = LessonRecallTail({ sessionId: 's', turn: { turn: 9, status: 'closed' }, seq: 92, t,
+    loadRecalls: async () => [{ id: 'l', key: '验', text: 'Read first.', turn: 9, recallSeq: 13 }], verdictConfirmed: () => {},
+  } as any) as any
+  child(tail, tailHooks); tailHooks.commit(); await flush()
+  const card = child(tail, tailHooks).props.children[0]
+  let view = child(card, cardHooks); cardHooks.commit()
+  elements(view).find(e => e.type === 'button').props.onClick(); await flush()
+  view = child(card, cardHooks)
+  assert.ok(textOf(view).includes(zh['recall.saved']))
+  const buttons = elements(view).filter(e => e.type === 'button')
+  assert.equal(buttons.length, 2)
+  assert.ok(buttons.every(b => b.props.disabled), 'a stray click on a saved card must not score a second verdict')
+  buttons[0].props.onClick(); await flush()
+  assert.equal(posts, 1)
+})
+
+test('a refused verdict says who may do it, and an auth outage says it is unavailable', async test => {
+  for (const [code, text] of [['owner-proof', zh['recall.refused']], ['owner-auth-unavailable', zh['recall.authUnavailable']], ['http:500', zh['recall.failed']]] as const) {
+    const cardHooks = hooks(), tailHooks = hooks()
+    test.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ error: { code, message: 'x' } }), { status: code === 'owner-proof' ? 403 : 503 }))
+    const tail = LessonRecallTail({ sessionId: 's', turn: { turn: 10, status: 'closed' }, seq: 93, t,
+      loadRecalls: async () => [{ id: 'l', key: '验', text: 'Read first.', turn: 10, recallSeq: 14 }], verdictConfirmed: () => { throw new Error('a refusal must not refresh the score') },
+    } as any) as any
+    child(tail, tailHooks); tailHooks.commit(); await flush()
+    const card = child(tail, tailHooks).props.children[0]
+    let view = child(card, cardHooks); cardHooks.commit()
+    elements(view).find(e => e.type === 'button').props.onClick(); await flush()
+    view = child(card, cardHooks)
+    const alert = elements(view).find(e => e.props.role === 'alert')
+    assert.ok(alert, code); assert.equal(textOf(alert), text, code)
+    cardHooks.close(); tailHooks.close()
+  }
+})

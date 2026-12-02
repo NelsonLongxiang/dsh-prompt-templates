@@ -17,6 +17,7 @@ type Tail = PropsRuntime<'conversation.chat.turnTail'> & Locale & LessonRecallFa
 function VerdictCard({ model, reference, sessionId, verdictConfirmed, t }: Locale & Pick<LessonRecallFace, 'verdictConfirmed'> & { model: LessonRecall; reference: string; sessionId: string }) {
   const action = useMemo(() => new LessonVerdictAction(model.id, reference, a => attachLessonVerdict(a.lessonId, a.verdict, a.ref, a.key)), [model.id, reference])
   const [state, setState] = useState<'idle' | 'pending' | 'failed' | 'saved'>('idle')
+  const [code, setCode] = useState<string | null>(null)
   const alive = useRef(true)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
   const accept = (job: Promise<TemplateActionResult> | null): void => {
@@ -25,19 +26,19 @@ function VerdictCard({ model, reference, sessionId, verdictConfirmed, t }: Local
     void job.then(result => {
       // Refresh the owning session even if its card was unmounted while the request completed.
       if (result.ok) verdictConfirmed(sessionId)
-      if (alive.current) setState(result.ok ? 'saved' : 'failed')
+      if (alive.current) { setCode(result.ok ? null : result.error.code); setState(result.ok ? 'saved' : 'failed') }
     })
   }
   return <section className={css.card} data-lesson-recall={model.recallSeq} aria-busy={state === 'pending'}>
     <header>{t('recall.title').replace('{turn}', String(model.turn))} · {model.key}</header>
     <p className={css.text}>{model.text}</p>
     <div className={css.actions}>
-      <button type="button" disabled={state === 'pending' || state === 'failed'} onClick={() => accept(action.submit('pass'))}>{t('recall.pass')}</button>
-      <button type="button" disabled={state === 'pending' || state === 'failed'} onClick={() => accept(action.submit('fail'))}>{t('recall.fail')}</button>
+      <button type="button" disabled={state !== 'idle'} onClick={() => { if (state === 'idle') accept(action.submit('pass')) }}>{t('recall.pass')}</button>
+      <button type="button" disabled={state !== 'idle'} onClick={() => { if (state === 'idle') accept(action.submit('fail')) }}>{t('recall.fail')}</button>
       {state === 'failed' && <button type="button" onClick={() => accept(action.retry())}>{t('recall.retry')}</button>}
     </div>
     {state === 'pending' && <p role="status">{t('recall.pending')}</p>}
-    {state === 'failed' && <p role="alert">{t('recall.failed')}</p>}
+    {state === 'failed' && <p role="alert">{t(code === 'owner-proof' ? 'recall.refused' : code === 'owner-auth-unavailable' ? 'recall.authUnavailable' : 'recall.failed')}</p>}
     {state === 'saved' && <p role="status">{t('recall.saved')}</p>}
   </section>
 }
