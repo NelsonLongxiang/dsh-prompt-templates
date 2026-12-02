@@ -10,12 +10,12 @@
 
 import type { ConversationTimelineSnapshot, ConversationViewSnapshotMap, TurnLocation } from '@deepseek-ai/dsh-client-ui-conversation/client'
 
+type CompatibleChatSnapshot<Views> = Views extends { chat: infer Snapshot } ? Snapshot : { readonly timeline: ConversationTimelineSnapshot }
+
 // Pinned peers omit ui-chat's type entry. Read only its existing public timeline, without importing its runtime.
 declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
   interface ConversationViewSnapshotStore {
-    get(target: 'chat'): ('chat' extends keyof ConversationViewSnapshotMap
-      ? ConversationViewSnapshotMap[Extract<'chat', keyof ConversationViewSnapshotMap>]
-      : { readonly timeline: ConversationTimelineSnapshot }) | undefined
+    get(target: 'chat'): CompatibleChatSnapshot<ConversationViewSnapshotMap> | undefined
   }
 }
 
