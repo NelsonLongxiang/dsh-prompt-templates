@@ -108,14 +108,34 @@ export function clampPoints(total: number): number {
 
 /**
  * Whether the pass just recorded graduates the lesson: `GRADUATE_PASS_STREAK` owner passes in a row
- * (no fail between them), and no recurrence within `GRADUATE_WINDOW_MS` before it. `history` is the
- * session's point events before this one, oldest first.
+ * (no fail between them), each on a different reference, and no recurrence within `GRADUATE_WINDOW_MS`
+ * before it. `history` is the session's point events before this one, oldest first.
+ *
+ * The streak counts evidence, not verdicts: the same reference passed three times is one piece of
+ * evidence, so it neither adds to the streak nor graduates. A pass with no reference (`ref` null) is
+ * its own evidence — older verdicts carry none, and they are not held back for that.
  */
+
+/**
+ * The last `GRADUATE_PASS_STREAK` events are passes on pairwise different references: a repeated
+ * reference (the same verdict recorded again) breaks the streak, while a null reference never repeats.
+ */
+function isPassStreak(recent: ReadonlyArray<PointEvent>): boolean {
+  if (recent.length !== GRADUATE_PASS_STREAK) return false
+  const seen = new Set<string>()
+  for (const event of recent) {
+    if (event.kind !== 'pass') return false
+    if (event.ref === null) continue
+    if (seen.has(event.ref)) return false
+    seen.add(event.ref)
+  }
+  return true
+}
+
 export function graduatesOnPass(history: ReadonlyArray<PointEvent>, now: string): boolean {
   if (hasGraduated(history)) return false
   const recent = history.slice(-GRADUATE_PASS_STREAK)
-  const streak = recent.length === GRADUATE_PASS_STREAK && recent.every(event => event.kind === 'pass')
-  if (!streak) return false
+  if (!isPassStreak(recent)) return false
   const nowMs = Date.parse(now)
   const since = nowMs - GRADUATE_WINDOW_MS
   return !history.some(event => event.kind === 'recurrence' && Date.parse(event.at) > since)

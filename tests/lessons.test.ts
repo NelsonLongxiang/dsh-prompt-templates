@@ -936,6 +936,25 @@ test('host (§5.17 S2): three owner passes in a row graduate the lesson once (+1
     assert.equal(points.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 0, 'a fail between passes breaks the streak')
     assert.equal(points.total, 50 + 3 - 5 + 3 + 3)
   })
+  await withHost({ lessons: { enabled: true } }, async (ctx, route, tools) => {
+    await result(ctx, 'c1', 'make test', true)
+    const written = await tools.get('lesson_write')?.execute({ text: '当评审测试改动时，先看测试数有没有突降。', type: '找' }, { agent: agentOf(S) })
+    const id = String(written?.['id'])
+    const post = (verdict: 'pass' | 'fail', ref: string) => request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict, ref })
+    // S2b: the same reference passed three times is one piece of evidence — it never graduates.
+    await post('pass', 'PR #1'); await post('pass', 'PR #1'); await post('pass', 'PR #1')
+    const same = (await request(route, `${BASE}/lessons?session_id=${S}`)).body.points
+    assert.equal(same.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 0, 'three passes on one reference do not graduate')
+    assert.equal(same.total, 50 + 3 + 3 + 3, 'each pass still scores; only graduation is held back')
+    // Two different references after that: the last three are now #1, #2, #3 — three distinct, and it graduates.
+    await post('pass', 'PR #2')
+    const two = (await request(route, `${BASE}/lessons?session_id=${S}`)).body.points
+    assert.equal(two.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 0, 'last three are #1, #1, #2: still a repeat')
+    await post('pass', 'PR #3')
+    const graduated = (await request(route, `${BASE}/lessons?session_id=${S}`)).body.points
+    assert.equal(graduated.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 1, 'last three are #1, #2, #3: graduates')
+    assert.equal(graduated.total, 50 + 3 * 5 + 10, 'five passes scored (three on #1, then #2, #3), then graduation')
+  })
 })
 
 test('host (§5.17 S2, review B5): graduation is the lesson own — the third pass graduates it, another lesson passes do not', async () => {

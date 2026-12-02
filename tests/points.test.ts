@@ -90,6 +90,27 @@ test('§5.17 a recurrence 14 days before the third pass no longer holds it back'
   assert.equal(graduatesOnPass(history, at(2)), true)
 })
 
+test('§5.17 S2b: the same reference passed three times is one piece of evidence and does not graduate', () => {
+  const same = [1, 2, 3].map(i => decodePointEvent(encodePointEvent('pass', 'PR #1', `k${i}`), at(i))!)
+  assert.equal(graduatesOnPass(same, at(3)), false, 'three passes on PR #1: no graduation')
+  const twoSame = [decodePointEvent(encodePointEvent('pass', 'PR #1', 'a'), at(0))!, decodePointEvent(encodePointEvent('pass', 'PR #1', 'b'), at(1))!]
+  assert.equal(graduatesOnPass(twoSame, at(2)), false, 'two on the same reference: not a streak of evidence')
+})
+
+test('§5.17 S2b: three passes on three different references graduate', () => {
+  const distinct = ['PR #1', 'PR #2', 'PR #3'].map((ref, i) => decodePointEvent(encodePointEvent('pass', ref, `k${i}`), at(i))!)
+  assert.equal(graduatesOnPass(distinct, at(2)), true)
+  const mixed = ['PR #1', 'PR #1', 'PR #2', 'PR #3'].map((ref, i) => decodePointEvent(encodePointEvent('pass', ref, `k${i}`), at(i))!)
+  assert.equal(graduatesOnPass(mixed, at(3)), true, 'a repeat older than the last three no longer blocks')
+})
+
+test('§5.17 S2b: a pass with no reference is its own evidence and a fail still resets', () => {
+  const nulls = ['a', 'b', 'c'].map((key, i) => decodePointEvent(encodePointEvent('pass', null, key), at(i))!)
+  assert.equal(graduatesOnPass(nulls, at(2)), true, 'three passes without a reference graduate (older verdicts carry none)')
+  const reset = ['PR #1', 'PR #2', 'PR #3'].map((ref, i) => decodePointEvent(encodePointEvent(i === 1 ? 'fail' : 'pass', ref, `k${i}`), at(i))!)
+  assert.equal(graduatesOnPass(reset, at(2)), false, 'a fail between passes resets the streak')
+})
+
 test('§5.17 a lesson graduates once', () => {
   const history = ['a', 'b', 'c'].map((key, i) => decodePointEvent(encodePointEvent('pass', null, key), at(i))!)
   assert.equal(graduatesOnPass(history, at(2)), true)
