@@ -75,7 +75,9 @@ export function decodePointEvent(origin: string | null, at: string): PointEvent 
   const m = /^(pass|fail|recurrence|graduate|improvement):(.*):([A-Za-z0-9._-]+)$/.exec(origin)
   if (m === null) return null
   const kind = m[1] as PointKind
-  return { kind, delta: POINT_RULES[kind], at, ref: m[2] === '' ? null : m[2], idempotencyKey: m[3]! }
+  // The regex guarantees all three groups on a match; a truthiness check narrows m[2] to string
+  // (empty and undefined both read back as null) under noUncheckedIndexedAccess.
+  return { kind, delta: POINT_RULES[kind], at, ref: m[2] ? m[2] : null, idempotencyKey: m[3]! }
 }
 
 /**
