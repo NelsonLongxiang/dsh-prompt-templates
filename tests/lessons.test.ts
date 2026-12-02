@@ -489,7 +489,7 @@ test('host (§5.17): GET /lessons carries the session RSI score — 50 with no p
     const writer = new TemplateStore(join(dir, 'db.sqlite3'))
     try { writer.lessons.record({ session_id: S, kind: 'round-verdict', template_id: id, turn: null, origin: 'pass:PR #0', origin_ref: null, content_sha256: null }) } finally { writer.close() }
     const legacy = (await request(route, `${BASE}/lessons?session_id=${S}`)).body
-    assert.equal(legacy.verdicts.pass, 1, 'the legacy verdict still counts as a verdict')
+    assert.equal(legacy.items[0].verdicts.pass, 1, 'the legacy verdict still counts as a verdict')
     assert.deepEqual(legacy.points, { total: 50, events: [] }, 'a round-verdict row is not a point event')
   })
 })
@@ -868,7 +868,7 @@ test('host (§5.17 S2): the verdict route refuses, and writes nothing, without s
     { name: 'missing Sec-Fetch-Site (headless)', connection: OWNER_CONNECTION, headers: HEADLESS_HEADERS, status: 403 },
     { name: 'cross-site', connection: OWNER_CONNECTION, headers: { 'sec-fetch-site': 'cross-site' }, status: 403 },
     { name: 'same-site is not same-origin', connection: OWNER_CONNECTION, headers: { 'sec-fetch-site': 'same-site' }, status: 403 },
-    { name: 'no Host Connection service', connection: undefined, headers: OWNER_HEADERS, status: 503 },
+    { name: 'no Host Connection service', connection: null, headers: OWNER_HEADERS, status: 503 },
     { name: 'no browser login', connection: NO_LOGIN_CONNECTION, headers: OWNER_HEADERS, status: 401 },
     { name: 'API peer is authenticated but is not the browser owner', connection: API_PEER_CONNECTION, headers: OWNER_HEADERS, status: 403 },
   ]
@@ -880,7 +880,7 @@ test('host (§5.17 S2): the verdict route refuses, and writes nothing, without s
       const res = await request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict: 'pass', ref: 'PR #1' }, c.headers)
       assert.equal(res.status, c.status, c.name)
       const after = (await request(route, `${BASE}/lessons?session_id=${S}`)).body
-      assert.deepEqual(after.verdicts, { pass: 0, fail: 0, latest: null }, `${c.name}: no verdict row`)
+      assert.deepEqual(after.items[0].verdicts, { pass: 0, fail: 0, latest: null }, `${c.name}: no verdict row`)
       assert.deepEqual(after.points, { total: 50, events: [] }, `${c.name}: no point event`)
     }, c.connection)
   }
@@ -900,7 +900,7 @@ test('host (§5.17 S2): the browser owner verdict records its point event in the
     assert.equal(again.body.duplicate, true)
     const after = (await request(route, `${BASE}/lessons?session_id=${S}`)).body
     assert.equal(after.points.total, 45, 'a replay is not scored again')
-    assert.equal(after.verdicts.fail, 1, 'a replay writes no second verdict row')
+    assert.equal(after.items[0].verdicts.fail, 1, 'a replay writes no second verdict row')
     // Same key with a different body is a conflict: 409, and nothing written.
     const clash = await request(route, `${BASE}/lessons/${id}/verdict`, 'POST', { verdict: 'pass', ref: 'PR #9', key: 'click-1' })
     assert.equal(clash.status, 409)
