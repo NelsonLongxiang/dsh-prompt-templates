@@ -424,7 +424,7 @@ test('client plugin loads against pinned slots plus documented turnTail, locale,
     assert.equal(live.getSnapshot().everOpened, true)
 
     const tails = core.entries('conversation.chat.turnTail')
-    assert.deepEqual(tails.map(entry => entry.options.id).sort(), ['host-existing', 'prompt-templates-lesson-recall'])
+    assert.deepEqual(tails.map(entry => entry.options.id).sort(), ['host-existing', 'prompt-templates-deliveries', 'prompt-templates-lesson-recall'])
     const recall = tails.find(entry => entry.options.id === 'prompt-templates-lesson-recall')?.inject?.() as { loadRecalls: unknown; verdictConfirmed: (id: string) => void }
     assert.equal(typeof recall.loadRecalls, 'function')
     assert.throws(() => slots.inject('not-a-declared-slot', () => undefined), /not declared/)
@@ -433,7 +433,8 @@ test('client plugin loads against pinned slots plus documented turnTail, locale,
     // for narrow composers, and the plugin picks one of the two by width.
     assert.deepEqual(composer.map(entry => entry.options.id).sort(), ['prompt-templates', 'prompt-templates-rsi-score'])
     assert.deepEqual(core.entries('conversation.input.dock').map(entry => entry.options.id), ['prompt-templates-rsi-score'])
-    const score = composer.find(entry => entry.options.id === 'prompt-templates-rsi-score')?.inject?.() as { subscribeScore: (id: string, cb: () => void) => () => void }
+    const score = composer.find(entry => entry.options.id === 'prompt-templates-rsi-score')?.inject?.() as { delivery: unknown; subscribeScore: (id: string, cb: () => void) => () => void }
+    assert.equal((tails.find(entry => entry.options.id === 'prompt-templates-deliveries')?.inject?.() as { delivery: unknown }).delivery, score.delivery)
     let reloads = 0
     const stopScore = score.subscribeScore('visible', () => { reloads++ })
     recall.verdictConfirmed('other'); assert.equal(reloads, 0)

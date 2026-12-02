@@ -1,3 +1,7 @@
+.pair { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.pair[hidden] { display: none; }
+.redDot { flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--dsw-alias-state-error-primary); }
+
 .badge {
   display: inline-flex;
   align-items: center;

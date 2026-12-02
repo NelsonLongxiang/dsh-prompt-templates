@@ -45,6 +45,15 @@ export class LessonVerdictAction {
 /** Owned by one client apply; successful verdicts invalidate only their session's displayed score. */
 export class RsiRefresh {
   private readonly listeners = new Set<(sessionId: string) => void>()
+  private readonly deliveries = new Set<{ team: string; listener: () => void }>()
+  subscribeDelivery(team: string, listener: () => void): () => void {
+    const entry = { team, listener }
+    this.deliveries.add(entry)
+    return () => { this.deliveries.delete(entry) }
+  }
+  deliveryConfirmed(team: string): void {
+    for (const entry of this.deliveries) if (entry.team === team) entry.listener()
+  }
   subscribe(listener: (sessionId: string) => void): () => void {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }

@@ -3,16 +3,17 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import { loadPoints } from './api.ts'
+import { DeliveryRedBadge, type DeliveryInjected } from './DeliveryExperience.tsx'
 import { rsiSeat } from './rsi-placement.ts'
 import css from './RsiBadge.module.css'
 
 type Seat = NonNullable<ReturnType<typeof rsiSeat>>
 type Locale = PropsLocale<'promptTemplates'>
-export interface RsiBadgeFace {
+export interface RsiBadgeFace extends DeliveryInjected {
   readonly subscribeScore: (sessionId: string, refresh: () => void) => () => void
 }
 
-function Score({ sessionId, subscribeScore, t }: Locale & RsiBadgeFace & { sessionId: string }) {
+function Score({ sessionId, subscribeScore, t }: Locale & Pick<RsiBadgeFace, 'subscribeScore'> & { sessionId: string }) {
   const [total, setTotal] = useState<number | null>(null)
   useEffect(() => {
     let current = true, generation = 0
@@ -36,7 +37,7 @@ function Score({ sessionId, subscribeScore, t }: Locale & RsiBadgeFace & { sessi
   )
 }
 
-function BadgeAt({ seat, sessionId, subscribeScore, t }: Locale & RsiBadgeFace & { seat: Seat; sessionId?: string | undefined }) {
+function BadgeAt({ seat, sessionId, subscribeScore, delivery, t }: Locale & RsiBadgeFace & { seat: Seat; sessionId?: string | undefined }) {
   const anchor = useRef<HTMLSpanElement>(null)
   const [placement, setPlacement] = useState<Seat | null>(null)
   useEffect(() => {
@@ -50,17 +51,17 @@ function BadgeAt({ seat, sessionId, subscribeScore, t }: Locale & RsiBadgeFace &
   }, [])
   const show = placement === seat && sessionId !== undefined && sessionId !== ''
   return (
-    <span ref={anchor} hidden={!show}>
-      {show && <Score key={sessionId} sessionId={sessionId} subscribeScore={subscribeScore} t={t} />}
+    <span ref={anchor} className={css.pair} hidden={!show}>
+      {show && <><DeliveryRedBadge key={sessionId + ":delivery"} sessionId={sessionId} delivery={delivery} t={t} /><Score key={sessionId} sessionId={sessionId} subscribeScore={subscribeScore} t={t} /></>}
     </span>
   )
 }
 
-export function RsiRight({ sessionId, subscribeScore, t }: PropsRuntime<'conversation.input.right'> & Locale & RsiBadgeFace) {
-  return <BadgeAt seat="right" sessionId={sessionId} subscribeScore={subscribeScore} t={t} />
+export function RsiRight({ sessionId, subscribeScore, delivery, t }: PropsRuntime<'conversation.input.right'> & Locale & RsiBadgeFace) {
+  return <BadgeAt seat="right" sessionId={sessionId} subscribeScore={subscribeScore} delivery={delivery} t={t} />
 }
 
 // The dock has an InputZone owner; the session still comes from the standard slot props.
-export function RsiDock({ sessionId, subscribeScore, t }: PropsRuntime<'conversation.input.dock'> & Locale & RsiBadgeFace) {
-  return <BadgeAt seat="dock" sessionId={sessionId} subscribeScore={subscribeScore} t={t} />
+export function RsiDock({ sessionId, subscribeScore, delivery, t }: PropsRuntime<'conversation.input.dock'> & Locale & RsiBadgeFace) {
+  return <BadgeAt seat="dock" sessionId={sessionId} subscribeScore={subscribeScore} delivery={delivery} t={t} />
 }
