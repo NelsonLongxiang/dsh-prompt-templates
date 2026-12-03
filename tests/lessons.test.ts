@@ -14,7 +14,7 @@ import * as host from '../src/index.ts'
 import { DEFAULT_EVENT_INJECT_CONFIG, observeToolResult, prepareEventReminders } from '../src/event-inject.ts'
 import { extractFeatures } from '../src/event-features.ts'
 import type { ObservationFeatures } from '../src/event-features.ts'
-import { CHURN_REWRITES, DEFAULT_LESSONS_CONFIG, LESSON_CATEGORY, LESSONS_MUST_READ_LINE, allowedTypes, lessonChurn, lessonKeep, lessonSimilarity, decideLessonType, lessonNone, lessonTimeline, lessonsOf, newLessonState, observeForLessons, openCardRound, pinLesson, prepareLessonMessages, proposeLessonType, renderLessonList, LESSON_LIST_MAX_CHARS, writeLesson } from '../src/lessons.ts'
+import { CHURN_REWRITES, DEFAULT_LESSONS_CONFIG, LESSON_CATEGORY, LESSONS_MUST_READ_LINE, allowedTypes, attachVerdict, lessonChurn, lessonKeep, lessonSimilarity, decideLessonType, lessonNone, lessonTimeline, lessonsOf, newLessonState, observeForLessons, openCardRound, pinLesson, prepareLessonMessages, proposeLessonType, renderLessonList, LESSON_LIST_MAX_CHARS, writeLesson } from '../src/lessons.ts'
 import { contentDigest } from '../src/interventions.ts'
 import type { LessonsConfig, LessonState } from '../src/lessons.ts'
 import { lessonToolsMissing } from '../src/inject.ts'
@@ -543,6 +543,55 @@ test('§5.17 S5 recurrence: a failed call in a lesson\'s situation after it was 
     w.call('make check', fail)
     assert.equal(replayPoints(w.store.lessons.pointEvents(S)).total, 35)
     assert.equal(replayPoints(w.store.lessons.pointEvents(S)).events.length, 3)
+  } finally { w.store.close() }
+})
+
+test('S5: host matching results settle each recall once; daily cap, recurrence and owner replacement', () => {
+  const w = world()
+  try {
+    w.call('make check')
+    const lesson = w.write('当改动后，先核对检查结果。', '验'); assert.ok(lesson.ok)
+    const recall = (turn: number) => {
+      w.state.deliverDue = 'resume'; w.step(turn)
+      const row = w.store.lessons.log(S).findLast(row => row.kind === 'delivered' && row.template_id === lesson.id)!
+      assert.equal(row.turn, turn)
+      return { seq: row.seq, ref: 'session:' + S + ';turn:' + turn + ';seq:90;recall:' + row.seq }
+    }
+    const a = recall(2)
+    w.call('make unrelated')
+    assert.deepEqual(w.store.lessons.recallResults(S), [])
+    w.call('make check'); w.call('make check')
+    const b = recall(3); w.call('make check')
+    const c = recall(4); w.call('make check', fail)
+    const failedCallId = w.state.last!.callId
+    observeForLessons(w.store, w.state, S, failedCallId, bash('make check', fail))
+    w.call('make check')
+    assert.deepEqual(w.store.lessons.recallResults(S).map(row => [row.recallSeq, row.turn, row.result]), [[a.seq, 2, 'pass'], [b.seq, 3, 'pass-unscored'], [c.seq, 4, 'fail']])
+    const score = () => replayPoints(w.store.lessons.pointEvents(S))
+    assert.deepEqual(score().events.map(e => e.kind), ['auto-pass', 'recurrence'])
+    assert.equal(score().total, 46)
+    assert.equal(attachVerdict(w.store, lesson.id, 'pass', c.ref.replace('turn:4;', 'turn:99;'), 'owner-wrong-turn').ok, false)
+    assert.ok(attachVerdict(w.store, lesson.id, 'fail', a.ref, 'owner-a').ok)
+    assert.equal(score().total, 40, 'owner fail replaces +1; the other recall still costs 5')
+    assert.ok(attachVerdict(w.store, lesson.id, 'pass', c.ref, 'owner-c').ok)
+    assert.equal(score().total, 48, 'owner pass replaces -5 rather than adding on top of it')
+    assert.equal(attachVerdict(w.store, lesson.id, 'fail', c.ref, 'owner-retry').ok, false)
+    assert.equal(w.store.lessons.pointEvents(S).length, 4, 'audit entries remain append-only')
+  } finally { w.store.close() }
+})
+
+test('S5: host-hit recording graduates a lesson after three distinct days only once', () => {
+  const w = world()
+  try {
+    w.call('make check')
+    const lesson = w.write('当改动后，先核对检查结果。', '验'); assert.ok(lesson.ok)
+    const digest = contentDigest(w.store.get(lesson.id)!.content)
+    for (let day = 1; day <= 4; day++) {
+      w.state.deliverDue = 'resume'; w.step(day + 1)
+      w.store.transaction(() => w.store.lessons.recordHit(S, lesson.id, 'match-' + day, day + 1, false, true, digest, new Date(Date.UTC(2030, 3, day)).toISOString()))
+    }
+    assert.equal(replayPoints(w.store.lessons.pointEvents(S)).total, 64)
+    assert.deepEqual(replayPoints(w.store.lessons.pointEvents(S)).events.map(e => e.kind), ['auto-pass', 'auto-pass', 'auto-pass', 'graduate', 'auto-pass'])
   } finally { w.store.close() }
 })
 

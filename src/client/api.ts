@@ -211,7 +211,7 @@ export interface VerdictsWire {
 
 /** §5.17: one point event of the session's RSI score. */
 export interface PointEventWire {
-  readonly kind: 'pass' | 'fail' | 'recurrence' | 'graduate' | 'improvement'
+  readonly kind: 'pass' | 'fail' | 'auto-pass' | 'recurrence' | 'graduate' | 'improvement'
   readonly delta: number
   readonly at: string
   readonly ref: string | null
@@ -219,22 +219,42 @@ export interface PointEventWire {
 }
 
 /** §5.17: the session's RSI score — the total held between 0 and 100, and the events it was replayed from. */
+export interface RecallResultWire {
+  readonly recallSeq: number
+  readonly turn: number | null
+  readonly result: 'pass' | 'fail' | 'pass-unscored'
+}
+
 export interface PointsWire {
   readonly total: number
   readonly events: readonly PointEventWire[]
+  readonly recallResults?: readonly RecallResultWire[]
 }
 
-const POINT_KINDS: readonly string[] = ['pass', 'fail', 'recurrence', 'graduate', 'improvement']
+const POINT_KINDS: readonly string[] = ['pass', 'fail', 'auto-pass', 'recurrence', 'graduate', 'improvement']
 
 /**
  * Load the visible session's RSI score (§5.17). Null when the host predates points or cannot be reached: the
  * caller shows "unavailable", never a made-up 50. Only well-formed events are kept; a malformed one is dropped.
  */
-export async function loadPoints(sessionId: string): Promise<PointsWire | null> {
+const pointReads = new Map<string, Promise<PointsWire | null>>()
+/** Multiple visible consumers may refresh the same session; share the in-flight read only. */
+export function loadPoints(sessionId: string): Promise<PointsWire | null> {
+  const existing = pointReads.get(sessionId)
+  if (existing) return existing
+  const pending = readPoints(sessionId).finally(() => { if (pointReads.get(sessionId) === pending) pointReads.delete(sessionId) })
+  pointReads.set(sessionId, pending)
+  return pending
+}
+
+/** A confirmed write must not reuse a read that started before it. */
+export function invalidatePoints(sessionId: string): void { pointReads.delete(sessionId) }
+
+async function readPoints(sessionId: string): Promise<PointsWire | null> {
   try {
     const response = await fetch(`${BASE}/lessons?session_id=${encodeURIComponent(sessionId)}`, { cache: 'no-store' })
     if (!response.ok) return null
-    const body = await response.json() as { points?: { total?: unknown; events?: unknown } }
+    const body = await response.json() as { points?: { total?: unknown; events?: unknown }; recallResults?: unknown }
     const points = body.points
     if (typeof points !== 'object' || points === null || typeof points.total !== 'number' || !Number.isFinite(points.total) || points.total < 0 || points.total > 100 || !Array.isArray(points.events)) return null
     const events: PointEventWire[] = []
@@ -243,7 +263,15 @@ export async function loadPoints(sessionId: string): Promise<PointsWire | null> 
       if (typeof item.delta !== 'number' || typeof item.at !== 'string' || typeof item.idempotencyKey !== 'string') continue
       events.push({ kind: item.kind as PointEventWire['kind'], delta: item.delta, at: item.at, ref: typeof item.ref === 'string' ? item.ref : null, idempotencyKey: item.idempotencyKey })
     }
-    return { total: points.total, events }
+    const recallResults: RecallResultWire[] = []
+    if (Array.isArray(body.recallResults)) for (const row of body.recallResults as Array<Record<string, unknown>>) {
+      if (row === null || typeof row !== 'object' || !Number.isSafeInteger(row.recallSeq) || (row.recallSeq as number) < 1) continue
+      if (row.turn !== null && (!Number.isSafeInteger(row.turn) || (row.turn as number) < 0)) continue
+      if (row.result === 'pass' || row.result === 'fail' || row.result === 'pass-unscored') {
+        recallResults.push({ recallSeq: row.recallSeq as number, turn: row.turn as number | null, result: row.result })
+      }
+    }
+    return Array.isArray(body.recallResults) ? { total: points.total, events, recallResults } : { total: points.total, events }
   } catch {
     return null
   }

@@ -5,7 +5,7 @@ import type {} from './slots.ts'
 import type { DeliveryFace } from './delivery-client.ts'
 import type { DeliveryAttempt } from './delivery-action.ts'
 import { deliveryScoreVersion, sameDeliveryScore } from './delivery-action.ts'
-import { isOwnerScore, latestCompletedTurn, type DeliveryRating, type DeliveryRecord, type DeliveryResult } from './delivery-experience.ts'
+import { deliveryDefault, isOwnerScore, latestCompletedTurn, type DeliveryRating, type DeliveryRecord, type DeliveryResult } from './delivery-experience.ts'
 import { useDeliveries } from './use-deliveries.ts'
 import { DeliverableCard } from './DeliverableCard.tsx'
 import { ScoreOrb } from './ScoreOrb.tsx'
@@ -24,7 +24,7 @@ export function DeliveryRedBadge({ sessionId, delivery, t, orb = false }: Locale
 }
 
 type Mode = 'idle' | 'editing' | 'pending' | 'failed' | 'saved' | 'view'
-function ScoreCard({ row, teamId, delivery, reload, t }: Locale & DeliveryInjected & { row: DeliveryRecord; teamId: string; reload: () => void }) {
+function ScoreCard({ row, teamId, delivery, reload, now, t }: Locale & DeliveryInjected & { row: DeliveryRecord; teamId: string; reload: () => void; now: number }) {
   const [mode, setMode] = useState<Mode>(row.ownerScore === undefined ? 'idle' : 'view')
   const [reason, setReason] = useState(row.ownerReason ?? '')
   const [feedback, setFeedback] = useState(row.feedback ?? '')
@@ -69,8 +69,10 @@ function ScoreCard({ row, teamId, delivery, reload, t }: Locale & DeliveryInject
   else if (error?.status === 503) failure = t('delivery.unavailable')
   else if (error?.code === 'changed') failure = t('delivery.changed')
   const editable = effective === 'idle' || effective === 'editing' || effective === 'pending' || effective === 'failed'
+  const automatic = deliveryDefault(shown, now)
   return <div>
     <p>{shown.result}</p>
+    {automatic !== null && <p>{t(automatic === 'pass' ? 'delivery.systemPass' : 'delivery.systemPending')}</p>}
     <DeliverableCard model={{ deliverableId: shown.deliverableId, title: t('delivery.id').replace('{id}', shown.displayId || shown.deliverableId), experience: shown.ownerScore ?? null, writable: true, readonlyReason: null }}
       t={t} onRate={rate} onEdit={edit} editing={editable} pending={effective === 'pending' || effective === 'failed'} reason={reason} feedback={feedback} onReason={setReason} onFeedback={setFeedback} />
     {shown.ownerScore !== undefined && !isOwnerScore(shown.scoredBy) && <p>{t('delivery.legacy')}</p>}
@@ -85,13 +87,13 @@ function ScoreCard({ row, teamId, delivery, reload, t }: Locale & DeliveryInject
   </div>
 }
 function SessionDeliveries({ sessionId, delivery, t }: Locale & DeliveryInjected & { sessionId: string }) {
-  const { value, reload } = useDeliveries(sessionId, delivery)
+  const { value, reload, now } = useDeliveries(sessionId, delivery)
   if (!value) return null
   const rows = value.rows.filter(row => row.memberSession === sessionId).sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
   if (rows.length === 0 && value.conflicts === 0) return null
   return <section aria-label={t('delivery.title')}>
     {rows.length > 0 && <header>{t('delivery.title')}</header>}
-    {rows.map(row => <ScoreCard key={JSON.stringify([value.teamId, row.deliverableId])} row={row} teamId={value.teamId} delivery={delivery} reload={reload} t={t} />)}
+    {rows.map(row => <ScoreCard key={JSON.stringify([value.teamId, row.deliverableId])} row={row} teamId={value.teamId} delivery={delivery} reload={reload} now={now} t={t} />)}
     {value.conflicts > 0 && <p>{t('delivery.conflicts')}</p>}
   </section>
 }

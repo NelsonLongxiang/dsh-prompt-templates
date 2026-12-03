@@ -420,7 +420,7 @@ async function handle(
           ...store.lessons.types(sessionId).map(t => ({ name: t.name, description: t.description, builtin: false, status: t.status, proposed_at: t.proposed_at, decided_at: t.decided_at }))]
         // §5.17: the session's RSI score, replayed from every point event (not only the log window below).
         const points = replayPoints(store.lessons.pointEvents(sessionId))
-        return json(res, 200, { schema: SCHEMA_VERSION, items, types, cards: store.lessons.cardStats(sessionId), points, log: store.lessons.log(sessionId, Number(url.searchParams.get('limit') ?? 100)) })
+        return json(res, 200, { schema: SCHEMA_VERSION, items, types, cards: store.lessons.cardStats(sessionId), points, recallResults: store.lessons.recallResults(sessionId), log: store.lessons.log(sessionId, Number(url.searchParams.get('limit') ?? 100)) })
       }
       // Phase 2: the owner pins a lesson; it is loaded at the session's next start, resume or compaction.
       const lessonId = rest[0]

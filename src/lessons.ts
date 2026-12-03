@@ -34,7 +34,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { extractFeatures } from './event-features.ts'
 import type { ObservationFeatures, ToolOutcomeProbe } from './event-features.ts'
 import { contentDigest } from './interventions.ts'
-import { encodePointEvent, graduatesOnPass, replayPoints } from './points.ts'
+import { decodePointEvent, encodePointEvent, graduatesOnAutoPass, graduatesOnPass, replayPoints, type PointRow } from './points.ts'
 import type { TemplateStore } from './store.ts'
 import { objectParameters, registerWhenToolsReady, withOutput } from './tool-registry.ts'
 
@@ -234,7 +234,7 @@ export interface CueRow extends CueFeatures {
   readonly created_at: string
 }
 
-export type LessonLogKind = 'prompted' | 'written' | 'superseded' | 'recalled' | 'pinned-loaded' | 'card-injected' | 'round-closed' | 'round-missed' | 'round-na' | 'type-proposed' | 'type-decided' | 'round-verdict' | 'self-pinned' | 'self-unpinned' | 'owner-unpinned' | 'delivered' | 'point-event'
+export type LessonLogKind = 'prompted' | 'written' | 'superseded' | 'recalled' | 'pinned-loaded' | 'card-injected' | 'round-closed' | 'round-missed' | 'round-na' | 'type-proposed' | 'type-decided' | 'round-verdict' | 'self-pinned' | 'self-unpinned' | 'owner-unpinned' | 'delivered' | 'point-event' | 'recall-result'
 
 /** How a recall round ended: the recalled lesson rewritten, a new lesson written, or nothing by the deadline. */
 export type RoundOutcome = 'updated' | 'written' | 'none'
@@ -356,10 +356,10 @@ export class LessonStore {
   }
 
   /** Append one log row; returns its seq so a later row can point back at it. */
-  record(row: Omit<LessonLogRow, 'seq' | 'at'>): number {
+  record(row: Omit<LessonLogRow, 'seq' | 'at'>, at = new Date().toISOString()): number {
     const result = this.#db.prepare(`INSERT INTO lesson_log (session_id, kind, template_id, turn, origin, origin_ref, content_sha256, at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(row.session_id, row.kind, row.template_id, row.turn, row.origin, row.origin_ref, row.content_sha256, new Date().toISOString())
+      .run(row.session_id, row.kind, row.template_id, row.turn, row.origin, row.origin_ref, row.content_sha256, at)
     return Number(result.lastInsertRowid)
   }
 
@@ -369,10 +369,22 @@ export class LessonStore {
   }
 
   /** §5.17: the session's point events, oldest first — every row of the kind, not only the last `limit` log rows, so the score is replayed from all of them. With `templateId`, only that lesson's (graduation is per lesson). */
-  pointEvents(sessionId: string, templateId?: string): Array<{ origin: string | null; at: string }> {
-    return templateId === undefined
-      ? this.#db.prepare("SELECT origin, at FROM lesson_log WHERE session_id = ? AND kind = 'point-event' ORDER BY seq").all(sessionId) as Array<{ origin: string | null; at: string }>
-      : this.#db.prepare("SELECT origin, at FROM lesson_log WHERE session_id = ? AND template_id = ? AND kind = 'point-event' ORDER BY seq").all(sessionId, templateId) as Array<{ origin: string | null; at: string }>
+  pointEvents(sessionId: string, templateId?: string): PointRow[] {
+    const sql = "SELECT origin, at, origin_ref, template_id FROM lesson_log WHERE session_id = ? AND kind = 'point-event'"
+    const rows = (templateId === undefined
+      ? this.#db.prepare(sql + ' ORDER BY seq').all(sessionId)
+      : this.#db.prepare(sql + ' AND template_id = ? ORDER BY seq').all(sessionId, templateId)) as Array<PointRow & { template_id: string | null }>
+    return rows.map(({ origin, at, origin_ref, template_id }) => {
+      // Pre-S5 owner verdicts already carried the card reference, but not its audit suffix.
+      if (template_id !== null && origin_ref?.startsWith('verdict:') && !/;recall=[1-9][0-9]*$/.test(origin_ref)) {
+        const event = decodePointEvent(origin, at)
+        if (event?.ref?.startsWith('session:') && (event.kind === 'pass' || event.kind === 'fail')) {
+          const recall = this.recallForReference(sessionId, template_id, event.ref)
+          if (recall !== undefined) return { origin, at, origin_ref: origin_ref + ';recall=' + recall }
+        }
+      }
+      return { origin, at, origin_ref: origin_ref ?? null }
+    })
   }
 
   lastPromptTurn(sessionId: string): number | undefined {
@@ -450,6 +462,16 @@ export class LessonStore {
     return this.#db.prepare("SELECT * FROM lesson_log WHERE template_id = ? AND kind = 'recalled' ORDER BY seq DESC LIMIT 1").get(templateId) as unknown as LessonLogRow | undefined
   }
 
+  /** Resolve only a persisted recall of the lesson named in this session's card. The close seq is UI-only. */
+  recallForReference(sessionId: string, templateId: string, ref: string): number | undefined {
+    const fields = /^session:([^;]+);turn:(\d+);seq:(\d+);recall:([1-9]\d*)$/.exec(ref)
+    if (!fields || fields[1] !== encodeURIComponent(sessionId)) return undefined
+    const seq = Number(fields[4]), turn = Number(fields[2])
+    if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(turn)) return undefined
+    const row = this.#db.prepare("SELECT seq FROM lesson_log WHERE seq = ? AND session_id = ? AND template_id = ? AND turn = ? AND kind IN ('recalled', 'delivered')").get(seq, sessionId, templateId, turn)
+    return row === undefined ? undefined : seq
+  }
+
   /** B3b: external verdicts the owner attached to this lesson's rounds, and the latest one. */
   verdicts(templateId: string): VerdictSummary {
     const rows = this.#db.prepare("SELECT origin, at FROM lesson_log WHERE template_id = ? AND kind = 'round-verdict' ORDER BY seq").all(templateId) as Array<{ origin: string | null; at: string }>
@@ -464,16 +486,44 @@ export class LessonStore {
     return { pass, fail, latest }
   }
 
-  /** Note one call that matched a lesson's cue: whether it failed, and whether the lesson had been recalled by then. */
-  recordHit(sessionId: string, templateId: string, callId: string, turn: number | null, failed: boolean, afterRecall: boolean): void {
-    const at = new Date().toISOString()
+  /** First objective result per persisted recall, plus the existing per-hit recurrence. Called in the store transaction. */
+  recordHit(sessionId: string, templateId: string, callId: string, turn: number | null, failed: boolean, afterRecall: boolean, digest?: string, at = new Date().toISOString()): void {
+    if (callId !== '' && this.#db.prepare('SELECT 1 FROM lesson_hits WHERE template_id = ? AND session_id = ? AND call_id = ?').get(templateId, sessionId, callId)) return
     const hit = this.#db.prepare('INSERT INTO lesson_hits (session_id, template_id, call_id, turn, failed, after_recall, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(sessionId, templateId, callId, turn, failed ? 1 : 0, afterRecall ? 1 : 0, at)
-    // §5.17: a failure in a lesson's situation after it was handed to the model is a recurrence, and costs 5.
-    // The event rides the hit's own row number, so one hit is one event — never twice.
-    if (failed && afterRecall) {
-      this.record({ session_id: sessionId, kind: 'point-event', template_id: templateId, turn, origin: encodePointEvent('recurrence', callId, `hit-${String(hit.lastInsertRowid)}`), origin_ref: `hit:${String(hit.lastInsertRowid)}`, content_sha256: null })
+    if (!afterRecall) return
+    const hitRef = 'hit:' + String(hit.lastInsertRowid)
+    const visit = digest === undefined ? undefined : this.#db.prepare(`SELECT seq, kind, content_sha256 FROM lesson_log
+      WHERE session_id = ? AND template_id = ? AND kind IN ('recalled', 'delivered', 'written', 'superseded') ORDER BY seq DESC LIMIT 1`)
+      .get(sessionId, templateId) as { seq: number; kind: LessonLogKind; content_sha256: string | null } | undefined
+    const recall = visit !== undefined && visit.content_sha256 === digest && (visit.kind === 'recalled' || visit.kind === 'delivered') && !this.#db.prepare(`SELECT 1 FROM lesson_log
+      WHERE session_id = ? AND template_id = ? AND kind = 'recall-result' AND origin_ref = ?`).get(sessionId, templateId, String(visit.seq)) ? visit.seq : undefined
+    const origin_ref = hitRef + (recall === undefined ? '' : ';recall=' + recall)
+    const emit = (origin: string) => this.record({ session_id: sessionId, kind: 'point-event', template_id: templateId, turn, origin, origin_ref, content_sha256: null }, at)
+    if (failed) emit(encodePointEvent('recurrence', callId, 'hit-' + String(hit.lastInsertRowid)))
+    if (recall === undefined) return
+    const key = 'auto-pass-' + templateId + '-' + at.slice(0, 10)
+    const history = this.pointEvents(sessionId, templateId)
+    const owner = history.some(row => {
+      const event = decodePointEvent(row.origin, row.at)
+      return event !== null && (event.kind === 'pass' || event.kind === 'fail') && event.ref !== null
+        && this.recallForReference(sessionId, templateId, event.ref) === recall
+    })
+    const counted = !failed && !owner && !history.some(row => decodePointEvent(row.origin, row.at)?.idempotencyKey === key)
+    this.record({ session_id: sessionId, kind: 'recall-result', template_id: templateId, turn,
+      origin: failed ? 'fail' : counted ? 'pass' : 'pass-unscored', origin_ref: String(recall), content_sha256: digest ?? null }, at)
+    if (counted) {
+      emit(encodePointEvent('auto-pass', String(recall), key))
+      const audit = this.pointEvents(sessionId, templateId)
+      if (graduatesOnAutoPass(replayPoints(audit).events, at, audit)) {
+        emit(encodePointEvent('graduate', templateId, 'graduate-hit-' + String(hit.lastInsertRowid)))
+      }
     }
+  }
+
+  recallResults(sessionId: string) {
+    return this.#db.prepare(`SELECT CAST(origin_ref AS INTEGER) AS recallSeq, turn, origin AS result FROM lesson_log
+      WHERE session_id = ? AND kind = 'recall-result' ORDER BY seq`).all(sessionId)
   }
 
   /**
@@ -799,22 +849,33 @@ export function attachVerdict(store: TemplateStore, templateId: string, verdict:
   // file, so a verdict row never stands without its point event (or the reverse), and two connections racing the
   // same key serialize: the second reads the first's event and replays or conflicts instead of scoring twice.
   return store.transaction((): VerdictResult => {
-    const history = replayPoints(store.lessons.pointEvents(cue.session_id)).events
+    const history = store.lessons.pointEvents(cue.session_id).flatMap(row => {
+      const event = decodePointEvent(row.origin, row.at)
+      return event === null ? [] : [event]
+    })
+    const recall = store.lessons.recallForReference(cue.session_id, templateId, text)
+    if (/^session:[^;]+;turn:.*;recall:/.test(text) && recall === undefined) return { ok: false, code: 'bad-request', error: 'ref does not name a recall of this lesson' }
     const idempotencyKey = typeof key === 'string' && key !== '' ? key : undefined
+    if (idempotencyKey?.startsWith('auto-pass-')) return { ok: false, code: 'bad-request', error: 'reserved point event key' }
     if (idempotencyKey !== undefined) {
       const seen = history.find(event => event.idempotencyKey === idempotencyKey)
       // Same key, same body: replay the first result and write nothing. Same key, different body: a conflict (409), nothing written.
       if (seen !== undefined && seen.kind === verdict && seen.ref === text) return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: true }
       if (seen !== undefined) return { ok: false, code: 'conflict', error: `idempotency key ${idempotencyKey} was already used for a different verdict` }
     }
+    if (recall !== undefined && replayPoints(store.lessons.pointEvents(cue.session_id, templateId)).events.some(event =>
+      (event.kind === 'pass' || event.kind === 'fail') && event.ref !== null && store.lessons.recallForReference(cue.session_id, templateId, event.ref) === recall)) {
+      return { ok: false, code: 'conflict', error: 'recall already has an owner verdict' }
+    }
     const seq = store.lessons.record({ session_id: cue.session_id, kind: 'round-verdict', template_id: templateId, turn: null, origin: `${verdict}:${text}`, origin_ref: round === undefined ? null : String(round.seq), content_sha256: null })
     const auditRef = `verdict:${String(seq)}` + (operator === undefined ? '' : `;by=${oneLineText(operator)}`)
-    store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent(verdict, text, idempotencyKey ?? `verdict-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
+    store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent(verdict, text, idempotencyKey ?? `verdict-${String(seq)}`), origin_ref: auditRef + (recall === undefined ? '' : ';recall=' + recall), content_sha256: null })
     // Graduation is this lesson's, not the session's: its own events so far plus the pass just recorded. Once.
     if (verdict === 'pass') {
-      const mine = replayPoints(store.lessons.pointEvents(cue.session_id, templateId)).events
+      const audit = store.lessons.pointEvents(cue.session_id, templateId)
+      const mine = replayPoints(audit).events
       const now = new Date().toISOString()
-      if (graduatesOnPass(mine, now)) {
+      if (graduatesOnPass(mine, now, audit)) {
         store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent('graduate', templateId, `graduate-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
       }
     }
@@ -959,7 +1020,12 @@ export function observeForLessons(store: TemplateStore, state: LessonState, sess
   for (const cue of store.lessons.cues(sessionId)) {
     if (!cueMatches(cue, features)) continue
     // B4a: how the lesson's situation goes before and after it was handed to the model (ok and error only).
-    if (failed || features.outcome === 'ok') store.lessons.recordHit(sessionId, cue.template_id, callId, state.turn ?? null, failed, cue.recall_count > 0)
+    if (failed || features.outcome === 'ok') store.transaction(() => {
+      const lesson = store.get(cue.template_id)
+      if (lesson?.scope === 'session' && lesson.session_id === sessionId) {
+        store.lessons.recordHit(sessionId, cue.template_id, callId, state.turn ?? null, failed, cue.recall_count > 0, contentDigest(lesson.content))
+      }
+    })
   }
 }
 
@@ -996,8 +1062,13 @@ export const LESSON_USE_LINE = '这是你自己写下的体会。走到链路哪
  * §5.16: the session's lessons, handed over at a start, resume or compaction. Pinned ones first (old data), then in
  * the order of the chain and the approved types; at most LESSON_LIST_MAX_CHARS, the rest named by count.
  */
-export function renderLessonList(lessons: ReadonlyArray<Pick<LessonView, 'key' | 'content' | 'outcome'>>): string {
+export function renderLessonList(lessons: ReadonlyArray<Pick<LessonView, 'key' | 'content' | 'outcome'>>, lines = lessonListLines(lessons)): string {
   const head = `【工坊·体会｜本会话】你在这个会话里写下的体会（共 ${String(lessons.length)} 条）：`
+  const rest = lessons.length - lines.length
+  return [head, ...lines, ...(rest > 0 ? [`还有 ${String(rest)} 条没列出，用 lesson_timeline 查。`] : []), LESSON_USE_LINE, LESSONS_MUST_READ_LINE].join('\n')
+}
+
+function lessonListLines(lessons: ReadonlyArray<Pick<LessonView, 'key' | 'content' | 'outcome'>>): string[] {
   const lines: string[] = []
   let chars = 0
   for (const lesson of lessons) {
@@ -1008,8 +1079,7 @@ export function renderLessonList(lessons: ReadonlyArray<Pick<LessonView, 'key' |
     chars += n
     lines.push(line)
   }
-  const rest = lessons.length - lines.length
-  return [head, ...lines, ...(rest > 0 ? [`还有 ${String(rest)} 条没列出，用 lesson_timeline 查。`] : []), LESSON_USE_LINE, LESSONS_MUST_READ_LINE].join('\n')
+  return lines
 }
 
 function lessonMessage(mode: LessonsConfig['mode'], turn: number, step: number, bodies: readonly string[]): UserMessage {
@@ -1076,12 +1146,14 @@ export function prepareLessonMessages(store: TemplateStore, state: LessonState, 
     const all = lessonsOf(store, sessionId)
     const lessons = [...all.filter(l => pinned.has(l.id)), ...all.filter(l => !pinned.has(l.id))]
     if (!systemLessons && lessons.length > 0) {
-      const body = renderLessonList(lessons)
-      bodies.push(body)
-      for (const lesson of lessons) {
-        store.lessons.markRecalled(lesson.id, turn)
-        store.lessons.record({ session_id: sessionId, kind: 'delivered', template_id: lesson.id, turn, origin: source, origin_ref: null, content_sha256: contentDigest(lesson.content) })
-      }
+      const lines = lessonListLines(lessons)
+      bodies.push(renderLessonList(lessons, lines))
+      store.transaction(() => {
+        for (const lesson of lessons.slice(0, lines.length)) {
+          store.lessons.markRecalled(lesson.id, turn)
+          store.lessons.record({ session_id: sessionId, kind: 'delivered', template_id: lesson.id, turn, origin: source, origin_ref: null, content_sha256: contentDigest(lesson.content) })
+        }
+      })
     }
   }
   // A card round already asks for a lesson or a no-entry: do not ask twice in the same stretch.
@@ -1116,8 +1188,8 @@ export function registerLessons(ctx: Context, store: () => TemplateStore, config
       const name = String(e.name ?? '')
       if (LESSON_SELF_TOOLS.includes(name)) return
       const sessionId = e.agent?.session.header.id
-      if (sessionId === undefined || sessionId === null) return
-      observeForLessons(store(), stateOf(String(sessionId)), String(sessionId), String(e.callId ?? ''), extractFeatures(name, e.arguments, result as ToolOutcomeProbe))
+      if (sessionId === undefined || sessionId === null || typeof (result as ToolOutcomeProbe | null)?.isError !== 'boolean' || typeof e.callId !== 'string' || e.callId === '') return
+      observeForLessons(store(), stateOf(String(sessionId)), String(sessionId), e.callId, extractFeatures(name, e.arguments, result as ToolOutcomeProbe))
     } catch (error) { fault('skipped a tool result', error) }
   })
 

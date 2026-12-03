@@ -6,6 +6,11 @@
  * @module @nelsonlongxiang/dsh-prompt-templates/client/refresh
  */
 
+/** Boot the same visibility/focus refresh only in a browser. */
+export function startVisibleScoreRefresh(reload: () => void): () => void {
+  return typeof window === 'undefined' ? () => {} : startLibraryRefresh(reload)
+}
+
 /** How often the mounted library re-reads its rows, in milliseconds. */
 export const LIBRARY_REFRESH_MS = 15_000
 

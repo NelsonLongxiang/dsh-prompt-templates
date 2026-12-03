@@ -1,13 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { clampPoints, decodePointEvent, encodePointEvent, graduatesOnPass, hasGraduated, POINTS_START, POINT_RULES, replayPoints } from '../src/points.ts'
+import { clampPoints, decodePointEvent, encodePointEvent, graduatesOnAutoPass, graduatesOnPass, hasGraduated, POINTS_START, POINT_RULES, replayPoints } from '../src/points.ts'
 
 const at = (minutes: number): string => new Date(Date.UTC(2026, 11, 2, 0, minutes)).toISOString()
 const row = (kind: 'pass' | 'fail' | 'recurrence' | 'graduate' | 'improvement', key: string, minutes = 0, ref: string | null = null): { origin: string; at: string } =>
   ({ origin: encodePointEvent(kind, ref, key), at: at(minutes) })
 
 test("§5.17 the rules are the owner's table, and recording a wrong lesson is not itself a deduction", () => {
-  assert.deepEqual(POINT_RULES, { pass: 3, fail: -5, recurrence: -5, graduate: 10, improvement: 10 })
+  assert.deepEqual(POINT_RULES, { pass: 3, 'auto-pass': 1, fail: -5, recurrence: -5, graduate: 10, improvement: 10 })
   assert.equal(POINTS_START, 50)
 })
 
@@ -19,6 +19,17 @@ test('§5.17 owner pass adds 3 and owner fail subtracts 5', () => {
   const { total, events } = replayPoints([row('pass', 'k1'), row('fail', 'k2')])
   assert.equal(total, 48)
   assert.deepEqual(events.map(event => [event.kind, event.delta]), [['pass', 3], ['fail', -5]])
+})
+
+test('S5: auto graduation excludes a repeated date, an expired day, and successes before a recurrence', () => {
+  const item = (kind: 'auto-pass' | 'recurrence', day: number, key: string) => ({ origin: encodePointEvent(kind, null, key), at: new Date(Date.UTC(2030, 3, day)).toISOString() })
+  const a = item('auto-pass', 1, 'a'), b = item('auto-pass', 2, 'b'), c = item('auto-pass', 3, 'c')
+  const eligible = (rows: readonly (typeof a)[], now = c.at) => graduatesOnAutoPass(replayPoints(rows).events, now, rows)
+  assert.equal(eligible([a, b, c]), true)
+  assert.equal(eligible([a, b, item('auto-pass', 2, 'again')]), false)
+  assert.equal(eligible([a, b, item('auto-pass', 16, 'late')], item('auto-pass', 16, 'late').at), false)
+  assert.equal(eligible([a, b, item('recurrence', 2, 'r'), c]), false)
+  assert.equal(eligible([a, b, c, row('graduate', 'graduated')]), false)
 })
 
 test('§5.17 the total is held between 0 and 100', () => {

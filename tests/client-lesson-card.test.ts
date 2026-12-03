@@ -50,7 +50,7 @@ test('actual card handlers suppress a pending second click and refresh the visib
   const hold = new Promise<void>(resolve => { release = resolve })
   test.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
     if (init?.method === 'POST') { posts++; const b = JSON.parse(String(init.body)); await hold; score = 53; return new Response(JSON.stringify({ id: 'l', ...b }), { status: 200 }) }
-    reads++; return new Response(JSON.stringify({ points: { total: score, events: [] } }), { status: 200 })
+    reads++; return new Response(JSON.stringify({ points: { total: score, events: [] }, recallResults: [{ recallSeq: 11, turn: 10, result: 'pass' }] }), { status: 200 })
   })
   const face = { sessionId: 's', t, delivery: createDeliveryFace(bus), subscribeScore: (id: string, reload: () => void) => bus.subscribe(changed => { if (changed === id) reload() }) }
   const badge = RsiRight(face as any) as any
@@ -72,6 +72,7 @@ test('actual card handlers suppress a pending second click and refresh the visib
   let view = child(card, cardHooks); cardHooks.commit()
   let buttons = elements(view).filter(e => e.type === 'button')
   assert.deepEqual(buttons.map(b => b.props.children), ['判为正确 +3', '判为错误 −5'])
+  assert.match(textOf(view), /系统判：做对 [+]1.*第 10 轮同类操作成功/)
   buttons[0].props.onClick(); buttons[1].props.onClick()
   await Promise.resolve(); assert.equal(posts, 1); assert.equal(reads, 2, 'the badge score read plus the tail reading point events to restore judged cards (S3b)')
   view = child(card, cardHooks)

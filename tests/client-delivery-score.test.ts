@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { deliveryExperience, latestCompletedTurn, type ExperienceEntry } from '../src/client/delivery-experience.ts'
+import { deliveryDefault, deliveryExperience, latestCompletedTurn, nextDeliveryDefault, type ExperienceEntry } from '../src/client/delivery-experience.ts'
 const item = (score?: 1 | 2 | 3 | 4 | 5, i = 0, rework = 0, source: string | undefined = 'browser-owner'): ExperienceEntry => ({ deliverableId: String(i).padStart(3, '0'), at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), rework, ...(score === undefined ? {} : { ownerScore: score }), ...(source === undefined ? {} : { scoredBy: source }) })
 
 test('red replay clips at 100 before a later deduction: seven fives then one is 75', () => {
@@ -30,6 +30,18 @@ test('at ties use the complete id, and replacing a rating recomputes instead of 
   assert.equal(deliveryExperience([item(4)]), 54)
   assert.equal(deliveryExperience([item(2)]), 32)
 })
+test('S5: default delivery pass starts at exactly 72 hours, only on an unrated zero-rework row', () => {
+  const row = item(), due = Date.parse(row.at) + 72 * 60 * 60 * 1000
+  assert.equal(nextDeliveryDefault([row], due - 1), due)
+  assert.equal(deliveryDefault(row, due - 1), 'pending')
+  assert.equal(deliveryExperience([row], due - 1), 50)
+  assert.equal(nextDeliveryDefault([row], due), undefined)
+  assert.equal(deliveryDefault(row, due), 'pass')
+  assert.equal(deliveryExperience([row], due), 52)
+  assert.equal(deliveryExperience([{ ...row, rework: 1 }], due), 45)
+  assert.equal(deliveryExperience([{ ...row, ownerScore: 4 }], due), 54, 'owner rating replaces +2')
+})
+
 test('the target-neutral chat timeline selects one last closed turn, ignoring open and unloaded boundaries', () => {
   const timeline = { turnOrder: [1, 2, 3, 4], turns: new Map([[1, { status: 'closed' }], [2, { status: 'closed' }], [3, { status: 'open' }], [4, { status: 'unknown' }]]) }
   assert.equal(latestCompletedTurn(timeline as any), 2)

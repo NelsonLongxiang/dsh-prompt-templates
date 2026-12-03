@@ -3,6 +3,7 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import { loadPoints } from './api.ts'
+import { startVisibleScoreRefresh } from './refresh.ts'
 import { DeliveryRedBadge, type DeliveryInjected } from './DeliveryExperience.tsx'
 import { rsiSeat } from './rsi-placement.ts'
 import { ScoreOrb } from './ScoreOrb.tsx'
@@ -27,7 +28,8 @@ function Score({ sessionId, subscribeScore, t, orb }: Locale & Pick<RsiBadgeFace
     }
     const unsubscribe = subscribeScore(sessionId, refresh)
     refresh()
-    return () => { current = false; unsubscribe() }
+    const stopRefresh = startVisibleScoreRefresh(refresh)
+    return () => { current = false; unsubscribe(); stopRefresh() }
   }, [sessionId, subscribeScore])
   const label = total === null ? t('rsi.unavailable') : t('rsi.total').replace('{score}', String(total))
   if (orb) return <ScoreOrb total={total} label={label} tone="blue" />
