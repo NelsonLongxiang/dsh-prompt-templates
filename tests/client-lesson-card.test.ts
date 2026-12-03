@@ -7,11 +7,38 @@ import { recallReference } from '../src/client/lesson-recalls.ts'
 import { zh } from '../src/client/locales.ts'
 register('./dsh-contract-loader.mjs', import.meta.url)
 const { LessonRecallTail } = await import('../src/client/LessonRecallCard.tsx')
-const { RsiRight } = await import('../src/client/RsiBadge.tsx')
+const { RsiLeft, RsiRight, RsiDock } = await import('../src/client/RsiBadge.tsx')
 
 import { hooks, elements, textOf, child, flush } from './client-hook-driver.mjs'
 import { createDeliveryFace } from '../src/client/delivery-client.ts'
 const t = (key: keyof typeof zh) => zh[key]
+
+test('the visible composer selects red/blue orbs or one compact pair without duplicate seats', () => {
+  const oldObserver = globalThis.ResizeObserver
+  const widths = { clientWidth: 900 }
+  const callbacks: (() => void)[] = []
+  globalThis.ResizeObserver = class {
+    constructor(callback: () => void) { callbacks.push(callback) }
+    observe() {} disconnect() {}
+  } as any
+  const face = { sessionId: 's', t, delivery: createDeliveryFace(new RsiRefresh()), subscribeScore: () => () => {} }
+  const seats = [RsiLeft, RsiRight, RsiDock].map(component => ({ element: component(face as any), driver: hooks() }))
+  const view = () => seats.map(({ element, driver }) => child(element, driver))
+  const visible = () => view().map(el => el.props.hidden ? [] : el.props.children.props.children.filter(Boolean).map((e: any) => e.props.orb))
+  try {
+    assert.deepEqual(visible(), [[], [false, false], []], 'unknown width uses compact right only')
+    view().forEach(el => { el.ref.current = { closest: () => widths } })
+    seats.forEach(({ driver }) => driver.commit())
+    assert.deepEqual(visible(), [[true], [true], []], 'wide composer uses red left and blue right')
+    widths.clientWidth = 719; callbacks.forEach(measure => measure())
+    assert.deepEqual(visible(), [[], [], [false, false]], 'narrow composer uses compact dock only')
+    widths.clientWidth = 0; callbacks.forEach(measure => measure())
+    assert.deepEqual(visible(), [[], [], []], 'hidden composer has no score seats')
+  } finally {
+    seats.forEach(({ driver }) => driver.close())
+    globalThis.ResizeObserver = oldObserver
+  }
+})
 
 test('actual card handlers suppress a pending second click and refresh the visible blue score after confirmation', async test => {
   const bus = new RsiRefresh(), cardHooks = hooks(), tailHooks = hooks(), badgeHooks = hooks(), scoreHooks = hooks()
@@ -30,8 +57,10 @@ test('actual card handlers suppress a pending second click and refresh the visib
   const outer = child(badge, badgeHooks)
   outer.ref.current = { closest: () => ({ clientWidth: 900 }) }; badgeHooks.commit()
   const scoreElement = child(badge, badgeHooks).props.children.props.children[1]
+  const orbHooks = hooks(); test.after(() => orbHooks.close())
+  const scoreView = () => child(child(scoreElement, scoreHooks), orbHooks)
   child(scoreElement, scoreHooks); scoreHooks.commit(); await flush()
-  assert.ok(textOf(child(scoreElement, scoreHooks)).includes('RSI 50'))
+  assert.equal(scoreView().props['aria-label'], '本会话 RSI 分 50'); orbHooks.commit()
   const tail = LessonRecallTail({ sessionId: 's', turn: { turn: 7, status: 'closed' }, seq: 90, t,
     loadRecalls: async () => [{ id: 'l', key: '验', text: 'Read the result first.', turn: 7, recallSeq: 11 }, { id: 'other-turn', key: '找', text: 'A different turn.', turn: 8, recallSeq: 12 }],
     verdictConfirmed: (id: string) => bus.confirmed(id),
@@ -49,7 +78,8 @@ test('actual card handlers suppress a pending second click and refresh the visib
   assert.ok(elements(view).filter(e => e.type === 'button').every(e => e.props.disabled))
   release(); await flush(); await flush()
   assert.equal(posts, 1); assert.equal(reads, 3, 'confirmation invalidates the same visible session without a session switch (the first two reads are the badge and the S3b restore)')
-  assert.ok(textOf(child(scoreElement, scoreHooks)).includes('RSI 53'))
+  assert.equal(scoreView().props['aria-label'], '本会话 RSI 分 53'); orbHooks.commit()
+  assert.ok(textOf(scoreView()).includes('+3'), 'the orb animates the confirmed read-back delta')
   cardHooks.close(); scoreHooks.close(); bus.confirmed('s'); await flush(); assert.equal(reads, 3)
 })
 

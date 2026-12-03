@@ -43,7 +43,7 @@ import {
 } from './api.ts'
 import { PromptPanel } from './Panel.tsx'
 import { PanelButton } from './PanelButton.tsx'
-import { RsiDock, RsiRight, type RsiBadgeFace } from './RsiBadge.tsx'
+import { RsiDock, RsiLeft, RsiRight, type RsiBadgeFace } from './RsiBadge.tsx'
 import { LessonRecallTail, type LessonRecallFace } from './LessonRecallCard.tsx'
 import { DeliveryTail } from './DeliveryExperience.tsx'
 import { createDeliveryFace } from './delivery-client.ts'
@@ -249,6 +249,10 @@ export function apply(ctx: ClientContext): void {
     name: 'conversation.chat.turnTail', id: 'prompt-templates-deliveries', order: 40, locale: NS,
     inject: () => ({ delivery }),
   }, DeliveryTail))
+  ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+    name: 'conversation.input.left', id: 'prompt-templates-delivery-score', order: 11, locale: NS,
+    inject: () => scoreFace,
+  }, RsiLeft))
   ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
     name: 'conversation.input.right', id: 'prompt-templates-rsi-score', order: 11, locale: NS,
     inject: () => scoreFace,
