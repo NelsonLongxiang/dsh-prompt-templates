@@ -14,7 +14,7 @@ import * as host from '../src/index.ts'
 import { DEFAULT_EVENT_INJECT_CONFIG, observeToolResult, prepareEventReminders } from '../src/event-inject.ts'
 import { extractFeatures } from '../src/event-features.ts'
 import type { ObservationFeatures } from '../src/event-features.ts'
-import { CHURN_REWRITES, DEFAULT_LESSONS_CONFIG, LESSON_CATEGORY, LESSONS_MUST_READ_LINE, allowedTypes, lessonChurn, lessonKeep, lessonSimilarity, decideLessonType, lessonNone, lessonTimeline, lessonsOf, newLessonState, observeForLessons, openCardRound, pinLesson, prepareLessonMessages, proposeLessonType, renderLessonList, LESSON_LIST_MAX_CHARS, writeLesson } from '../src/lessons.ts'
+import { CHURN_REWRITES, DEFAULT_LESSONS_CONFIG, LESSON_CATEGORY, LESSONS_MUST_READ_LINE, allowedTypes, cueMatches, lessonChurn, lessonKeep, lessonSimilarity, decideLessonType, lessonNone, lessonTimeline, lessonsOf, newLessonState, observeForLessons, openCardRound, pinLesson, prepareLessonMessages, proposeLessonType, renderLessonList, LESSON_LIST_MAX_CHARS, writeLesson } from '../src/lessons.ts'
 import { contentDigest } from '../src/interventions.ts'
 import type { LessonsConfig, LessonState } from '../src/lessons.ts'
 import { lessonToolsMissing } from '../src/inject.ts'
@@ -539,6 +539,16 @@ test('lesson hit diagnostics never add or remove points, including failures afte
   } finally { w.store.close() }
 })
 
+test('recurrence: same tool and preparation cannot match an empty target fingerprint', () => {
+  const features = bash('TOKEN_X=abc /opt/py/bin/python build.py')
+  assert.notEqual(features.stableFingerprint, '')
+  const cue = { tool_name: features.toolName, stable_fingerprint: features.stableFingerprint, target_fingerprint: features.targetFingerprint, rule_id: null }
+  assert.equal(cueMatches(cue, features), true)
+  assert.equal(cueMatches({ ...cue, target_fingerprint: '' }, features), false)
+  assert.equal(cueMatches(cue, { ...features, targetFingerprint: '' }), false)
+  assert.equal(cueMatches({ ...cue, target_fingerprint: '' }, { ...features, targetFingerprint: '' }), false)
+})
+
 test('host: PTC child and actual failures change hits but not any point event or displayed total', async () => {
   await withHost({}, async (ctx, route, tools, dir) => {
     const emit = (callId: string, name: string, args: unknown, outcome: unknown, rootCallId = callId) =>
@@ -567,11 +577,19 @@ test('host: PTC child and actual failures change hits but not any point event or
     const path = BASE + '/lessons?session_id=' + S
     const before = (await request(route, path)).body.points
     assert.equal(before.total, 45)
-    // Shape observed at turn 910: child had no meta, only the host trailing exit marker.
-    const child = { isError: false, content: [{ type: 'text', text: 'test: command not recognized\n[exit code: 1]' }] }
+    // Turn 910, step 56 (observation 10695/10696): the child had no meta, only the host's exit marker.
+    const child = { isError: false, content: [{ type: 'text', text: "test: 术语 'test' 不会被识别为 cmdlet、函数、脚本文件或可执行程序的名称。\r\n[exit code: 1]" }] }
+    assert.equal(extractFeatures('bash', command, child).outcome, 'error:exit:1')
     await emit('parent:ptc:1', 'bash', command, child, 'parent')
     await emit('parent:ptc:1', 'bash', command, child, 'parent')
-    await emit('parent', 'run_code', code, { isError: false, value: { logs: ['exitCode: 1'] } })
+    const wrapper = { isError: false, value: { logs: ['exitCode: 1'] }, content: [{ type: 'text', text: '  exitCode: 1,' }] }
+    assert.equal(extractFeatures('run_code', code, wrapper).outcome, 'ok')
+    await emit('parent', 'run_code', code, wrapper)
+    const raw = new DatabaseSync(join(dir, 'db.sqlite3'), { readOnly: true })
+    try {
+      const hits = raw.prepare('SELECT call_id, turn, failed, after_recall FROM lesson_hits WHERE session_id = ? ORDER BY seq').all(S)
+      assert.deepEqual(hits.map(row => [row.call_id, row.turn, row.failed, row.after_recall]), [['parent:ptc:1', 2, 1, 1]])
+    } finally { raw.close() }
     await emit('another:ptc:1', 'bash', command, { isError: false, value: { kind: 'foreground', exitCode: 2 } }, 'another')
     await emit('another', 'run_code', code, error) // failed child already explains this enclosing failure
     await emit('another', 'run_code', code, error)
