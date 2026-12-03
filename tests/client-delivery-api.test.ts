@@ -37,16 +37,33 @@ test('a host without the light member read falls back to the whole team state', 
   }
 })
 test('the light read never counts a remote member row or a roster for another canvas', async t => {
-  let canvas = 'canvas/team'
+  let canvas = 'canvas/team', remote = true
+  const calls: string[] = []
+  // The loader swallows errors into null, so a ledger read must be recorded here and asserted outside the mock.
   t.mock.method(globalThis, 'fetch', async (url: unknown) => {
-    const path = String(url)
+    const path = String(url); calls.push(path.slice(base.length))
     if (path.endsWith('/teams')) return json({ teams: [{ id: '', canvas: 'canvas/team' }] })
-    assert.equal(path, base + '/members?teamId=')
-    return json({ teamId: '', canvas, router: null, members: [{ sessionId: 's', role: 'member', remote: true }] })
+    if (path.includes('/deliverables')) return json(ledger())
+    return json({ teamId: '', canvas, router: null, members: [{ sessionId: 's', role: 'member', ...(remote ? { remote } : {}) }] })
   })
   assert.equal(await loadDeliverySnapshot('s'), null)
-  canvas = 'canvas/other'
+  canvas = 'canvas/other'; remote = false
   assert.equal(await loadDeliverySnapshot('s'), null)
+  assert.deepEqual(calls, ['/teams', '/members?teamId=', '/teams', '/members?teamId='])
+})
+test('the router counts as a member on both reads and the team id is encoded', async t => {
+  for (const light of [true, false]) {
+    const calls: string[] = []
+    t.mock.method(globalThis, 'fetch', async (url: unknown) => {
+      const path = String(url); calls.push(path.slice(base.length))
+      if (path.endsWith('/teams')) return json({ teams: [{ id: 'a&b', canvas: 'canvas/team' }] })
+      if (path.includes('/deliverables')) return json(ledger())
+      if (path.includes('/members')) return light ? json({ canvas: 'canvas/team', router: 's', members: [] }) : json({}, 404)
+      return json({ settings: { canvas: 'canvas/team', router: 's', members: [] } })
+    })
+    assert.equal((await loadDeliverySnapshot('s'))?.teamId, 'a&b')
+    assert.deepEqual(calls, ['/teams', '/members?teamId=a%26b', ...(light ? [] : ['?teamId=a%26b']), '/deliverables?teamId=a%26b'])
+  }
 })
 test('unknown, remote-only or ambiguous membership never falls back to the primary team', async t => {
   let mode = 'unknown', deliveries = 0
