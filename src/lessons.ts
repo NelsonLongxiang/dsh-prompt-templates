@@ -31,7 +31,7 @@ import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import type { DatabaseSync } from 'node:sqlite'
-import { extractFeatures } from './event-features.ts'
+import { extractFeatures, exitCodeOf, structuredExitCode } from './event-features.ts'
 import type { ObservationFeatures, ToolOutcomeProbe } from './event-features.ts'
 import { contentDigest } from './interventions.ts'
 import { encodePointEvent, graduatesOnPass, replayPoints } from './points.ts'
@@ -47,6 +47,7 @@ export const LESSON_MAX = 160
 export const PAUSE_AFTER = 3
 /** Tools whose own results never become a lesson's cue. */
 export const LESSON_SELF_TOOLS: readonly string[] = ['lesson_write', 'lesson_none', 'lesson_keep', 'lesson_timeline', 'lesson_type_propose', 'selfcheck_write', 'selfcheck_conclude']
+const LESSON_POLL_TOOLS = new Set(['job_output', 'job_list'])
 /** Total characters of the pinned lessons loaded at one start (phase 2). */
 export const PINNED_MAX_CHARS = 400
 /** §5.16: the lesson list handed over at a start, resume or compaction is at most this many characters. */
@@ -466,14 +467,11 @@ export class LessonStore {
 
   /** Note one call that matched a lesson's cue: whether it failed, and whether the lesson had been recalled by then. */
   recordHit(sessionId: string, templateId: string, callId: string, turn: number | null, failed: boolean, afterRecall: boolean): void {
-    const at = new Date().toISOString()
-    const hit = this.#db.prepare('INSERT INTO lesson_hits (session_id, template_id, call_id, turn, failed, after_recall, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(sessionId, templateId, callId, turn, failed ? 1 : 0, afterRecall ? 1 : 0, at)
-    // §5.17: a failure in a lesson's situation after it was handed to the model is a recurrence, and costs 5.
-    // The event rides the hit's own row number, so one hit is one event — never twice.
-    if (failed && afterRecall) {
-      this.record({ session_id: sessionId, kind: 'point-event', template_id: templateId, turn, origin: encodePointEvent('recurrence', callId, `hit-${String(hit.lastInsertRowid)}`), origin_ref: `hit:${String(hit.lastInsertRowid)}`, content_sha256: null })
-    }
+    // One authoritative result per call and lesson. The insert never writes the point-event ledger.
+    this.#db.prepare(`INSERT INTO lesson_hits (session_id, template_id, call_id, turn, failed, after_recall, at)
+      SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+        SELECT 1 FROM lesson_hits WHERE template_id = ? AND session_id = ? AND call_id = ?
+      )`).run(sessionId, templateId, callId, turn, failed ? 1 : 0, afterRecall ? 1 : 0, new Date().toISOString(), templateId, sessionId, callId)
   }
 
   /**
@@ -933,11 +931,10 @@ function cueOf(features: ObservationFeatures, ruleId: string | null = null): Cue
   return { tool_name: features.toolName, stable_fingerprint: features.stableFingerprint, target_fingerprint: features.targetFingerprint, rule_id: ruleId }
 }
 
-/** Whether a call's features fall in a lesson's situation: same tool, and the same preparation or the same target. */
+/** The caller selects the session's cues. Preparation fingerprints describe context, not the action. */
 export function cueMatches(cue: CueFeatures, features: ObservationFeatures): boolean {
-  if (cue.tool_name === '' || cue.tool_name !== features.toolName) return false
-  return (cue.stable_fingerprint !== '' && cue.stable_fingerprint === features.stableFingerprint)
-    || (cue.target_fingerprint !== '' && cue.target_fingerprint === features.targetFingerprint)
+  return cue.tool_name !== '' && cue.tool_name === features.toolName
+    && cue.target_fingerprint !== '' && cue.target_fingerprint === features.targetFingerprint
 }
 
 /**
@@ -945,6 +942,8 @@ export function cueMatches(cue: CueFeatures, features: ObservationFeatures): boo
  * signal), and count the call against every lesson whose situation it matches (background recurrence only, §5.16).
  */
 export function observeForLessons(store: TemplateStore, state: LessonState, sessionId: string, callId: string, features: ObservationFeatures): void {
+  if (callId === '' || LESSON_POLL_TOOLS.has(features.toolName) || features.targetFingerprint === '') return
+  if (features.outcome !== 'ok' && !features.outcome.startsWith('error:')) return
   state.last = { features, callId }
   const target = features.targetFingerprint
   if (features.outcome.startsWith('error')) {
@@ -958,8 +957,7 @@ export function observeForLessons(store: TemplateStore, state: LessonState, sess
   const failed = features.outcome.startsWith('error')
   for (const cue of store.lessons.cues(sessionId)) {
     if (!cueMatches(cue, features)) continue
-    // B4a: how the lesson's situation goes before and after it was handed to the model (ok and error only).
-    if (failed || features.outcome === 'ok') store.lessons.recordHit(sessionId, cue.template_id, callId, state.turn ?? null, failed, cue.recall_count > 0)
+    store.lessons.recordHit(sessionId, cue.template_id, callId, state.turn ?? null, failed, cue.recall_count > 0)
   }
 }
 
@@ -1098,11 +1096,34 @@ export function prepareLessonMessages(store: TemplateStore, state: LessonState, 
   return bodies.length === 0 ? [] : [lessonMessage(config.mode, turn, step, bodies)]
 }
 
-type ExecLike = { callId?: unknown; name?: unknown; arguments?: unknown; agent?: { session: { header: { id: unknown } } } }
+type ExecLike = { callId?: unknown; rootCallId?: unknown; parent?: unknown; name?: unknown; arguments?: unknown; agent?: { session: { header: { id: unknown } } } }
+type LessonResult = ToolOutcomeProbe & { readonly value?: unknown }
+
+/** Use the bash tool's own final result, never strings printed inside a run_code program. */
+function lessonResult(name: string, result: LessonResult): LessonResult | null {
+  if (typeof result?.isError !== 'boolean') return null
+  if (result.isError) {
+    const code = result.error?.info?.code
+    return code === 'ABORTED' || code === 'ABORTED_BEFORE_DISPATCH' ? null : result
+  }
+  if (name !== 'bash') return result
+  const value = result.value as { kind?: unknown; aborted?: unknown; timedOut?: unknown; stopped?: unknown; signal?: unknown } | null | undefined
+  if (value?.kind === 'background' || value?.kind === 'promoted' || value?.aborted === true || value?.stopped !== undefined) return null
+  const exit = exitCodeOf(result.meta) ?? (value?.kind === 'foreground' ? exitCodeOf(value) : null)
+  if (value?.timedOut === true || typeof value?.signal === 'string') return null
+  // Legacy bash exposes nonzero exits through the exact trailing marker; there is no such fallback for run_code.
+  if (exit === null) {
+    if (value?.kind === 'foreground' || structuredExitCode(name, result) === null) return null
+    return result
+  }
+  return { ...result, meta: { exitCode: exit } }
+}
 
 /** Register the observer, the step consumer and `lesson_write`. All of it is inert unless `config().enabled`. */
 export function registerLessons(ctx: Context, store: () => TemplateStore, config: () => LessonsConfig, systemLessons: () => boolean = () => false): void {
   const sessions = new Map<string, LessonState>()
+  // The host drains nested dispatches before emitting the root. Retain bounded evidence across result replays.
+  const failedRoots = new Set<string>()
   const stateOf = (id: string): LessonState => { let s = sessions.get(id); if (s === undefined) { s = newLessonState(); sessions.set(id, s) } return s }
   let faultReported = false
   const fault = (label: string, error: unknown): void => {
@@ -1114,10 +1135,21 @@ export function registerLessons(ctx: Context, store: () => TemplateStore, config
       if (!config().enabled) return
       const e = exec as ExecLike
       const name = String(e.name ?? '')
-      if (LESSON_SELF_TOOLS.includes(name)) return
+      if (name === '' || LESSON_SELF_TOOLS.includes(name) || LESSON_POLL_TOOLS.has(name)) return
       const sessionId = e.agent?.session.header.id
-      if (sessionId === undefined || sessionId === null) return
-      observeForLessons(store(), stateOf(String(sessionId)), String(sessionId), String(e.callId ?? ''), extractFeatures(name, e.arguments, result as ToolOutcomeProbe))
+      if (sessionId === undefined || sessionId === null || typeof e.callId !== 'string' || e.callId === '') return
+      const sid = String(sessionId)
+      const root = typeof e.rootCallId === 'string' ? JSON.stringify([sid, e.rootCallId]) : undefined
+      const child = e.parent !== undefined || (typeof e.rootCallId === 'string' && e.rootCallId !== e.callId)
+      const failedChild = name === 'run_code' && root !== undefined && failedRoots.has(root)
+      const final = lessonResult(name, result as LessonResult)
+      if (final === null || (name === 'run_code' && (!final.isError || failedChild))) return
+      const features = extractFeatures(name, e.arguments, final)
+      if (child && root !== undefined && features.outcome.startsWith('error:')) {
+        failedRoots.add(root)
+        if (failedRoots.size > 1024) failedRoots.delete(failedRoots.values().next().value!)
+      }
+      observeForLessons(store(), stateOf(sid), sid, e.callId, features)
     } catch (error) { fault('skipped a tool result', error) }
   })
 

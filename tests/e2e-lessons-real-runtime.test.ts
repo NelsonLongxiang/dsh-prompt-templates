@@ -72,7 +72,7 @@ test('real ToolRuntime: card round, typed lesson, hand-over after compaction, ke
     const bash = async (command: string): Promise<void> => {
       n += 1
       const exec = { callId: `c${String(n)}`, rootCallId: `c${String(n)}`, name: 'bash', arguments: { command }, agent, signal: new AbortController().signal }
-      await (ctx as unknown as { emit: (...args: unknown[]) => unknown }).emit('tools/result', exec, { isError: false, value: null, content: [] })
+      await (ctx as unknown as { emit: (...args: unknown[]) => unknown }).emit('tools/result', exec, { isError: false, value: { kind: 'foreground', exitCode: 0 }, content: [] })
     }
     await bash('TOKEN_X=1 /opt/py/bin/python build.py')
     const written = await call('lesson_write', { text: '先查已有入口，再写脚本。', type: '找', outcome: 'right' })
@@ -101,7 +101,7 @@ test('real ToolRuntime: card round, typed lesson, hand-over after compaction, ke
     assert.ok(timeline.entries.some(e => e.kind === 'round-closed' && e.outcome === 'kept'))
     assert.ok(!kinds.includes('recalled'), 'nothing is recalled any more')
     // B4a: one more call in the lesson's situation, through the real tools/result event, counts as after the hand-over.
-    await bash('TOKEN_X=1 /opt/py/bin/python deploy.py')
+    await bash('TOKEN_X=1 /opt/py/bin/python lint.py')
     // The route: lessons by type, the approved type, and the card yield (2 injections: 1 lesson, 1 no-entry).
     const read = await request(`${BASE}/lessons?session_id=${S}`)
     const found = read.body.items.find((i: { key: string }) => i.key === '找')

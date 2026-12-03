@@ -14,7 +14,7 @@ import * as host from '../src/index.ts'
 import { DEFAULT_EVENT_INJECT_CONFIG, observeToolResult, prepareEventReminders } from '../src/event-inject.ts'
 import { extractFeatures } from '../src/event-features.ts'
 import type { ObservationFeatures } from '../src/event-features.ts'
-import { CHURN_REWRITES, DEFAULT_LESSONS_CONFIG, LESSON_CATEGORY, LESSONS_MUST_READ_LINE, allowedTypes, lessonChurn, lessonKeep, lessonSimilarity, decideLessonType, lessonNone, lessonTimeline, lessonsOf, newLessonState, observeForLessons, openCardRound, pinLesson, prepareLessonMessages, proposeLessonType, renderLessonList, LESSON_LIST_MAX_CHARS, writeLesson } from '../src/lessons.ts'
+import { CHURN_REWRITES, DEFAULT_LESSONS_CONFIG, LESSON_CATEGORY, LESSONS_MUST_READ_LINE, allowedTypes, cueMatches, lessonChurn, lessonKeep, lessonSimilarity, decideLessonType, lessonNone, lessonTimeline, lessonsOf, newLessonState, observeForLessons, openCardRound, pinLesson, prepareLessonMessages, proposeLessonType, renderLessonList, LESSON_LIST_MAX_CHARS, writeLesson } from '../src/lessons.ts'
 import { contentDigest } from '../src/interventions.ts'
 import type { LessonsConfig, LessonState } from '../src/lessons.ts'
 import { lessonToolsMissing } from '../src/inject.ts'
@@ -226,7 +226,7 @@ test('§5.16 no recall: a call in a lesson\'s situation injects nothing, opens n
     const id = written.ok ? written.id : ''
     assert.equal(written.ok && written.round, null, 'no round to close')
     for (let turn = 2; turn <= 6; turn += 1) {
-      w.call('TOKEN_X=abc /opt/py/bin/python lint.py')
+      w.call('TOKEN_X=abc /opt/py/bin/python build.py')
       assert.deepEqual(w.step(turn), [], 'nothing is recalled')
     }
     assert.equal(w.store.lessons.openRounds(S).length, 0)
@@ -381,7 +381,7 @@ const agentOf = (sessionId: string): unknown => ({ session: { header: { id: sess
 
 async function result(ctx: Context, callId: string, command: string, isError = false): Promise<void> {
   const exec = { callId, rootCallId: callId, name: 'bash', arguments: { command }, agent: agentOf(S), signal: new AbortController().signal }
-  const outcome = isError ? { isError: true, error: { message: 'x', info: { name: 'E', code: 'EXIT_1' } }, content: [] } : { isError: false, value: null, content: [] }
+  const outcome = isError ? { isError: true, error: { message: 'x', info: { name: 'E', code: 'EXIT_1' } }, content: [] } : { isError: false, value: { kind: 'foreground', exitCode: 0 }, content: [] }
   await (ctx as unknown as { emit: (...args: unknown[]) => unknown }).emit('tools/result', exec, outcome)
 }
 
@@ -517,33 +517,98 @@ test('host (§5.17): point events are replayed from the whole log, not the log w
   })
 })
 
-test('§5.17 S5 recurrence: a failed call in a lesson\'s situation after it was handed over costs 5, once per hit; a failure before, or a success, costs nothing', () => {
+test('lesson hit diagnostics never add or remove points, including failures after recall', () => {
   const w = world()
   try {
     w.call('make check')
     const written = w.write('当评审测试改动时，先看测试数有没有突降。', '找')
-    const id = written.ok ? written.id : ''
-    // Before the lesson is handed to the model: a failure is counted as a hit (recurrence.before.fails) but is not a recurrence.
+    assert.ok(written.ok)
+    for (const [kind, key] of [['recurrence', 'legacy'], ['pass', 'owner']] as const) {
+      w.store.lessons.record({ session_id: S, kind: 'point-event', template_id: written.id, turn: null,
+        origin: encodePointEvent(kind, null, key), origin_ref: null, content_sha256: null })
+    }
+    const before = replayPoints(w.store.lessons.pointEvents(S))
+    assert.equal(before.total, 48)
     w.call('make check', fail)
-    assert.deepEqual(replayPoints(w.store.lessons.pointEvents(S)), { total: 50, events: [] }, 'a failure before hand-over is not a recurrence')
-    assert.equal(w.store.lessons.recurrence(id).before.fails, 1, 'the hit itself is still counted')
-    // Hand the lesson over (recall_count > 0), then fail in its situation again.
-    w.store.lessons.markRecalled(id, 2)
+    w.store.lessons.markRecalled(written.id, 2)
     w.call('make check', fail)
-    const points = replayPoints(w.store.lessons.pointEvents(S))
-    assert.equal(points.total, 45)
-    assert.deepEqual(points.events.map(event => [event.kind, event.delta, event.ref]), [['recurrence', -5, 'call-3']], 'one event per failing hit after hand-over, keyed by the hit row')
-    assert.equal(w.store.lessons.recurrence(id).after.fails, 1)
-    // A success in the same situation is a hit but never a point event.
+    observeForLessons(w.store, w.state, S, w.state.last!.callId, bash('make check', fail))
     w.call('make check')
-    assert.equal(replayPoints(w.store.lessons.pointEvents(S)).total, 45)
-    assert.equal(w.store.lessons.recurrence(id).after.hits, 2)
-    // Two more failures: two more events, each its own key.
-    w.call('make check', fail)
-    w.call('make check', fail)
-    assert.equal(replayPoints(w.store.lessons.pointEvents(S)).total, 35)
-    assert.equal(replayPoints(w.store.lessons.pointEvents(S)).events.length, 3)
+    assert.deepEqual(w.store.lessons.recurrence(written.id), { before: { hits: 1, fails: 1 }, after: { hits: 2, fails: 1 } })
+    assert.deepEqual(replayPoints(w.store.lessons.pointEvents(S)), before)
   } finally { w.store.close() }
+})
+
+test('recurrence: same tool and preparation cannot match an empty target fingerprint', () => {
+  const features = bash('TOKEN_X=abc /opt/py/bin/python build.py')
+  assert.notEqual(features.stableFingerprint, '')
+  const cue = { tool_name: features.toolName, stable_fingerprint: features.stableFingerprint, target_fingerprint: features.targetFingerprint, rule_id: null }
+  assert.equal(cueMatches(cue, features), true)
+  assert.equal(cueMatches({ ...cue, target_fingerprint: '' }, features), false)
+  assert.equal(cueMatches(cue, { ...features, targetFingerprint: '' }), false)
+  assert.equal(cueMatches({ ...cue, target_fingerprint: '' }, { ...features, targetFingerprint: '' }), false)
+})
+
+test('host: PTC child and actual failures change hits but not any point event or displayed total', async () => {
+  await withHost({}, async (ctx, route, tools, dir) => {
+    const emit = (callId: string, name: string, args: unknown, outcome: unknown, rootCallId = callId) =>
+      (ctx as unknown as { emit: (...args: unknown[]) => unknown }).emit('tools/result', {
+        callId, rootCallId, name, arguments: args, agent: agentOf(S), signal: new AbortController().signal,
+      }, outcome)
+    const command = { command: 'make check' }, code = { code: 'console.log(1)' }, poll = { job_id: 'fixture' }
+    const success = { isError: false, value: { kind: 'foreground', exitCode: 0 } }
+    const error = { isError: true, error: { info: { code: 'CODE_RUN_FAILED' } }, content: [{ type: 'text', text: 'Error: code run failed (exception)' }] }
+    await preStep(ctx, 1)
+    await emit('seed-bash', 'bash', command, success)
+    const bashLesson = await tools.get('lesson_write')!.execute({ text: '改动后先检查结果。', type: '验' }, { agent: agentOf(S) })
+    await emit('seed-code', 'run_code', code, error)
+    const codeLesson = await tools.get('lesson_write')!.execute({ text: '失败时先核对真实异常。', type: '找' }, { agent: agentOf(S) })
+    const db = new TemplateStore(join(dir, 'db.sqlite3'))
+    try {
+      const pollCue = (name: string, args: unknown) => ({ tool_name: name, stable_fingerprint: '', target_fingerprint: extractFeatures(name, args, ok).targetFingerprint, rule_id: null })
+      for (const [name, args] of [['job_output', poll], ['job_list', {}]] as const) {
+        const existing = db.create({ name: '体会·' + name, content: '历史轮询线索。', scope: 'session', session_id: S, category: LESSON_CATEGORY })
+        db.lessons.addCue(existing.id, S, pollCue(name, args), 'last-call', null, 1)
+      }
+      db.lessons.record({ session_id: S, kind: 'point-event', template_id: String(bashLesson.id), turn: 1,
+        origin: encodePointEvent('recurrence', 'historical-hit', 'legacy-recurrence'), origin_ref: null, content_sha256: null })
+    } finally { db.close() }
+    await created(ctx, 'compact'); await preStep(ctx, 2)
+    const path = BASE + '/lessons?session_id=' + S
+    const before = (await request(route, path)).body.points
+    assert.equal(before.total, 45)
+    // Turn 910, step 56 (observation 10695/10696): the child had no meta, only the host's exit marker.
+    const child = { isError: false, content: [{ type: 'text', text: "test: 术语 'test' 不会被识别为 cmdlet、函数、脚本文件或可执行程序的名称。\r\n[exit code: 1]" }] }
+    assert.equal(extractFeatures('bash', command, child).outcome, 'error:exit:1')
+    await emit('parent:ptc:1', 'bash', command, child, 'parent')
+    await emit('parent:ptc:1', 'bash', command, child, 'parent')
+    const wrapper = { isError: false, value: { logs: ['exitCode: 1'] }, content: [{ type: 'text', text: '  exitCode: 1,' }] }
+    assert.equal(extractFeatures('run_code', code, wrapper).outcome, 'ok')
+    await emit('parent', 'run_code', code, wrapper)
+    const raw = new DatabaseSync(join(dir, 'db.sqlite3'), { readOnly: true })
+    try {
+      const hits = raw.prepare('SELECT call_id, turn, failed, after_recall FROM lesson_hits WHERE session_id = ? ORDER BY seq').all(S)
+      assert.deepEqual(hits.map(row => [row.call_id, row.turn, row.failed, row.after_recall]), [['parent:ptc:1', 2, 1, 1]])
+    } finally { raw.close() }
+    await emit('another:ptc:1', 'bash', command, { isError: false, value: { kind: 'foreground', exitCode: 2 } }, 'another')
+    await emit('another', 'run_code', code, error) // failed child already explains this enclosing failure
+    await emit('another', 'run_code', code, error)
+    await emit('independent', 'run_code', code, error)
+    await emit('noisy-ok', 'bash', command, { ...success, content: [{ type: 'text', text: 'Error: not an exit status\n[exit code: 9]' }] })
+    await emit('aborted', 'bash', command, { ...error, error: { info: { code: 'ABORTED' } } })
+    await emit('ongoing', 'bash', command, { isError: false, value: { kind: 'promoted', jobId: 'fixture' } })
+    await emit('unknown', 'bash', command, { isError: false, content: [] })
+    await emit('timeout', 'bash', command, { isError: false, value: { kind: 'foreground', timedOut: true, exitCode: 0 } })
+    for (const status of ['running', 'failed']) await emit('poll-' + status, 'job_output', poll, { isError: false, value: { job: { status } } })
+    await emit('job-list', 'job_list', {}, { isError: false, value: [] })
+    const after = (await request(route, path)).body
+    assert.equal(after.items.length, 4)
+    const item = (id: unknown) => after.items.find((item: { id: unknown }) => item.id === id)
+    assert.deepEqual(item(bashLesson.id).recurrence.after, { hits: 3, fails: 2 })
+    assert.deepEqual(item(codeLesson.id).recurrence.after, { hits: 1, fails: 1 })
+    for (const row of after.items.filter((row: { key: string }) => row.key.startsWith('job_'))) assert.deepEqual(row.recurrence.after, { hits: 0, fails: 0 })
+    assert.deepEqual(after.points, before, 'the unchanged blue orb reads this same points.total and points.events')
+  })
 })
 
 test('host (B5b): GET /version reports the loaded server version from the package manifest, the schema and the features', async () => {
@@ -820,17 +885,20 @@ test('recurrence: calls matching a lesson are counted before and after it was fi
     const first = w.write('别手工带 TOKEN_X，先用 make 入口。', '收')
     const id = first.ok ? first.id : ''
     assert.equal(first.ok && first.round, 'written', 'the lesson closes the card round')
-    w.call('TOKEN_X=abc /opt/py/bin/python lint.py', failed)
+    w.call('TOKEN_X=abc /opt/py/bin/python lint.py', failed) // same prefix, wrong target
+    w.call('TOKEN_X=abc /opt/py/bin/python build.py', failed)
     assert.deepEqual(w.store.lessons.recurrence(id), { before: { hits: 1, fails: 1 }, after: { hits: 0, fails: 0 } })
     w.state.deliverDue = 'compact'
     assert.ok(textOf(w.step(2)).includes('别手工带 TOKEN_X'), 'handed over')
-    w.call('TOKEN_X=abc /opt/py/bin/python test.py', failed)
-    w.call('TOKEN_X=abc /opt/py/bin/python test.py')
+    w.call('TOKEN_X=abc /opt/py/bin/python build.py', failed)
+    w.call('TOKEN_X=abc /opt/py/bin/python build.py')
+    w.call('TOKEN_X=abc /opt/py/bin/python build.py', fail, 'other-session', newLessonState())
+    observeForLessons(w.store, w.state, S, 'unknown', { ...bash('TOKEN_X=abc /opt/py/bin/python build.py'), outcome: 'unknown' })
     w.call('TOKEN_X=abc /opt/py/bin/python deploy.py')
-    assert.deepEqual(w.store.lessons.recurrence(id), { before: { hits: 1, fails: 1 }, after: { hits: 3, fails: 1 } })
+    assert.deepEqual(w.store.lessons.recurrence(id), { before: { hits: 1, fails: 1 }, after: { hits: 2, fails: 1 } })
     w.call('ls -la')
-    assert.equal(w.store.lessons.recurrence(id).after.hits, 3)
-    assert.deepEqual(w.store.lessons.cardStats(S).map(card => card.recurrence), [{ hits: 3, fails: 1 }])
+    assert.equal(w.store.lessons.recurrence(id).after.hits, 2)
+    assert.deepEqual(w.store.lessons.cardStats(S).map(card => card.recurrence), [{ hits: 2, fails: 1 }])
     assert.ok(!w.store.lessons.log(S).some(row => (row.kind as string) === 'cue-hit'))
   } finally { w.store.close() }
 })
