@@ -2,7 +2,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from './slots.ts'
-import { attachLessonVerdict, loadPoints, type TemplateActionResult } from './api.ts'
+import { attachLessonVerdict, invalidatePoints, loadPoints, type PointsWire, type RecallResultWire, type TemplateActionResult } from './api.ts'
+import { startVisibleScoreRefresh } from './refresh.ts'
 import { LessonVerdictAction } from './lesson-verdict.ts'
 import { recallReference, type LessonRecall } from './lesson-recalls.ts'
 import css from './LessonRecallCard.module.css'
@@ -30,7 +31,7 @@ export function judgedReferences(points: { readonly events: readonly { readonly 
   return refs
 }
 
-function VerdictCard({ model, reference, sessionId, verdictConfirmed, alreadyJudged, t }: Locale & Pick<LessonRecallFace, 'verdictConfirmed'> & { model: LessonRecall; reference: string; sessionId: string; alreadyJudged: boolean }) {
+function VerdictCard({ model, reference, sessionId, verdictConfirmed, alreadyJudged, system, t }: Locale & Pick<LessonRecallFace, 'verdictConfirmed'> & { model: LessonRecall; reference: string; sessionId: string; alreadyJudged: boolean; system: RecallResultWire | undefined }) {
   const action = useMemo(() => new LessonVerdictAction(model.id, reference, a => attachLessonVerdict(a.lessonId, a.verdict, a.ref, a.key)), [model.id, reference])
   // S3b: a verdict already recorded for this reference survives a page refresh — the card comes back
   // locked, so a second click cannot score the same recall again under a new key.
@@ -46,13 +47,16 @@ function VerdictCard({ model, reference, sessionId, verdictConfirmed, alreadyJud
     setState('pending')
     void job.then(result => {
       // Refresh the owning session even if its card was unmounted while the request completed.
-      if (result.ok) verdictConfirmed(sessionId)
+      if (result.ok) { invalidatePoints(sessionId); verdictConfirmed(sessionId) }
       if (alive.current) { setCode(result.ok ? null : result.error.code); setState(result.ok ? 'saved' : 'failed') }
     })
   }
+  const systemText = t(system?.result === 'pass' ? 'recall.systemPass' : system?.result === 'pass-unscored' ? 'recall.systemDaily' : system?.result === 'fail' ? 'recall.systemFail' : 'recall.noEvidence')
+  const evidence = system?.turn == null ? '' : ' ' + t(system.result === 'fail' ? 'recall.evidenceFail' : 'recall.evidencePass').replace('{turn}', String(system.turn))
   return <section className={css.card} data-lesson-recall={model.recallSeq} aria-busy={state === 'pending'}>
     <header>{t('recall.title').replace('{turn}', String(model.turn))} · {model.key}</header>
     <p className={css.text}>{model.text}</p>
+    {state !== 'saved' && !alreadyJudged && <p>{systemText}{evidence}</p>}
     <div className={css.actions}>
       <button type="button" disabled={state !== 'idle'} onClick={() => { if (state === 'idle') accept(action.submit('pass')) }}>{t('recall.pass')}</button>
       <button type="button" disabled={state !== 'idle'} onClick={() => { if (state === 'idle') accept(action.submit('fail')) }}>{t('recall.fail')}</button>
@@ -67,12 +71,15 @@ function VerdictCard({ model, reference, sessionId, verdictConfirmed, alreadyJud
 function CompletedRecalls({ sessionId, turn, seq, loadRecalls, verdictConfirmed, t }: Tail) {
   const [models, setModels] = useState<readonly LessonRecall[] | null>(null)
   // S3b: read the session's point events once per tail; each card is judged on its own recall reference.
-  const [judged, setJudged] = useState<JudgedRefs>(null)
+  const [points, setPoints] = useState<PointsWire | null>(null)
+  const judged = judgedReferences(points)
   useEffect(() => {
     let current = true
-    void loadPoints(sessionId).then(points => { if (current) setJudged(judgedReferences(points)) })
-    return () => { current = false }
-  }, [sessionId])
+    const refresh = () => { void loadPoints(sessionId).then(value => { if (current && value !== null) setPoints(value) }) }
+    refresh()
+    const stopRefresh = models?.length ? startVisibleScoreRefresh(refresh) : () => {}
+    return () => { current = false; stopRefresh() }
+  }, [sessionId, Boolean(models?.length) && typeof window !== 'undefined'])
   useEffect(() => {
     let current = true
     void loadRecalls(sessionId).then(rows => { if (current) setModels(rows?.filter(row => row.turn === turn.turn) ?? null) })
@@ -80,7 +87,7 @@ function CompletedRecalls({ sessionId, turn, seq, loadRecalls, verdictConfirmed,
   }, [sessionId, turn.turn, loadRecalls])
   return <>{models?.map(model => {
     const reference = recallReference(sessionId, turn.turn, seq, model.recallSeq)
-    return reference.length > 500 ? null : <VerdictCard key={model.recallSeq} model={model} reference={reference} sessionId={sessionId} verdictConfirmed={verdictConfirmed} alreadyJudged={judged?.has(reference) ?? false} t={t} />
+    return reference.length > 500 ? null : <VerdictCard key={model.recallSeq} model={model} reference={reference} sessionId={sessionId} verdictConfirmed={verdictConfirmed} alreadyJudged={judged?.has(reference) ?? false} system={points?.recallResults?.find(item => item.recallSeq === model.recallSeq)} t={t} />
   })}</>
 }
 

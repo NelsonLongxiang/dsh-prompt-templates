@@ -10,12 +10,13 @@
  */
 
 /** How a point event came about. */
-export type PointKind = 'pass' | 'fail' | 'recurrence' | 'graduate' | 'improvement'
+export type PointKind = 'pass' | 'fail' | 'auto-pass' | 'recurrence' | 'graduate' | 'improvement'
 
 /** The owner's scoring table (points per event). Recording a wrong lesson is itself 0: the deduction */
 /** falls on the mistake, never on writing it down. */
 export const POINT_RULES: Readonly<Record<PointKind, number>> = {
   pass: 3,
+  'auto-pass': 1,
   fail: -5,
   recurrence: -5,
   graduate: 10,
@@ -72,7 +73,7 @@ export function encodePointEvent(kind: PointKind, ref: string | null, idempotenc
 /** Decode a point event from a log row; null for a row that is not a well-formed point event. */
 export function decodePointEvent(origin: string | null, at: string): PointEvent | null {
   if (origin === null) return null
-  const m = /^(pass|fail|recurrence|graduate|improvement):(.*):([A-Za-z0-9._-]+)$/.exec(origin)
+  const m = /^(pass|fail|auto-pass|recurrence|graduate|improvement):(.*):([A-Za-z0-9._-]+)$/.exec(origin)
   if (m === null) return null
   const kind = m[1] as PointKind
   // The regex guarantees all three groups on a match; a truthiness check narrows m[2] to string
@@ -84,20 +85,23 @@ export function decodePointEvent(origin: string | null, at: string): PointEvent 
  * Replay point events into a score. An idempotency key counts once, whichever row came first; the
  * others are left out of the total and of the list, so a double click or a retried request is invisible.
  */
-export function replayPoints(rows: ReadonlyArray<{ readonly origin: string | null; readonly at: string }>): Points {
+export type PointRow = { readonly origin: string | null; readonly at: string; readonly origin_ref?: string | null }
+
+export function replayPoints(rows: ReadonlyArray<PointRow>): Points {
   const seen = new Set<string>()
-  const events: PointEvent[] = []
-  let total = POINTS_START
+  const audit: Array<{ event: PointEvent; recall?: string }> = []
+  const owner = new Set<string>()
   for (const row of rows) {
     const event = decodePointEvent(row.origin, row.at)
     if (event === null || seen.has(event.idempotencyKey)) continue
     seen.add(event.idempotencyKey)
-    events.push(event)
-    // Held between the bounds after every event, not once at the end: a session at 100 that earns more
-    // starts its next deduction from 100, and one at 0 starts its next gain from 0.
-    total = clampPoints(total + event.delta)
+    const recall = /^(?:verdict|hit):[1-9][0-9]*(?:;by=[^\r\n]*)?;recall=([1-9][0-9]*)$/.exec(row.origin_ref ?? '')?.[1]
+    if (recall !== undefined && (event.kind === 'pass' || event.kind === 'fail')) owner.add(recall)
+    audit.push(recall === undefined ? { event } : { event, recall })
   }
-  return { total, events }
+  const events = audit.filter(({ event, recall }) => recall === undefined || !owner.has(recall) || (event.kind !== 'auto-pass' && event.kind !== 'recurrence')).map(row => row.event)
+  // Suppress the superseded contribution before clamping each step, not by subtracting from the final total.
+  return { total: events.reduce((total, event) => clampPoints(total + event.delta), POINTS_START), events }
 }
 
 /** Hold a total between the bounds. */
@@ -132,13 +136,31 @@ function isPassStreak(recent: ReadonlyArray<PointEvent>): boolean {
   return true
 }
 
-export function graduatesOnPass(history: ReadonlyArray<PointEvent>, now: string): boolean {
+export function graduatesOnPass(history: ReadonlyArray<PointEvent>, now: string, audit?: readonly PointRow[]): boolean {
   if (hasGraduated(history)) return false
-  const recent = history.slice(-GRADUATE_PASS_STREAK)
+  const recent = history.filter(e => e.kind !== 'auto-pass').slice(-GRADUATE_PASS_STREAK)
   if (!isPassStreak(recent)) return false
   const nowMs = Date.parse(now)
   const since = nowMs - GRADUATE_WINDOW_MS
-  return !history.some(event => event.kind === 'recurrence' && Date.parse(event.at) > since)
+  return !(audit?.map(row => decodePointEvent(row.origin, row.at)) ?? history).some(event => event?.kind === 'recurrence' && Date.parse(event.at) > since)
+}
+
+/** Three UTC dates in a rolling 14-day window after the latest observed recurrence. */
+export function graduatesOnAutoPass(history: ReadonlyArray<PointEvent>, now: string, audit?: readonly PointRow[]): boolean {
+  if (hasGraduated(history)) return false
+  const end = Date.parse(now), start = end - GRADUATE_WINDOW_MS
+  const days = new Set<string>()
+  // An owner override replaces points, not the recorded fact of a recurrence.
+  const effective = new Set(history.map(event => event.idempotencyKey))
+  const ordered = audit?.map(row => decodePointEvent(row.origin, row.at)) ?? history
+  for (const event of ordered) {
+    if (event === null) continue
+    const time = Date.parse(event.at)
+    if (!(time >= start && time <= end)) continue
+    if (event.kind === 'recurrence') days.clear()
+    if (event.kind === 'auto-pass' && effective.has(event.idempotencyKey)) days.add(new Date(time).toISOString().slice(0, 10))
+  }
+  return days.size >= GRADUATE_PASS_STREAK
 }
 
 /** Whether the lesson already graduated: it does so once. */

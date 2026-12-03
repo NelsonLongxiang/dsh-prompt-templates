@@ -26,6 +26,7 @@ const reads = (path: string, rows: DeliveryRecord[], status = 200): Response => 
 }
 
 test('one latest tail shows this member only; a rating refreshes the whole-team red score, locks, and explicit edit replaces it', async ctx => {
+  ctx.mock.method(Date, 'now', () => Date.parse('2026-01-05T00:00:00Z'))
   const bus = new RsiRefresh(), delivery = createDeliveryFace(bus), tailHooks = hooks(), cardHooks = hooks(), redHooks = hooks()
   ctx.after(() => { cardHooks.close(); tailHooks.close(); redHooks.close() })
   let rows = [makeRow(), { ...makeRow('other', 'another-session'), ownerScore: 1 as const, scoredBy: 'browser-owner' }]
@@ -45,9 +46,10 @@ test('one latest tail shows this member only; a rating refreshes the whole-team 
   child(tail, tailHooks); tailHooks.commit(); await flush()
   let section = child(tail, tailHooks), card = cardOf(section)
   assert.equal(elements(section).filter(e => e.props.row).length, 1)
-  assert.equal(textOf(child(red, redHooks)), '25', 'the other member still contributes to the team score')
+  assert.equal(textOf(child(red, redHooks)), '27', 'the other member contributes −25 and this mature delivery defaults to +2')
   assert.equal(getCount, 3, 'the two initial readers share the scheduled snapshot')
   let view = child(card, cardHooks); cardHooks.commit()
+  assert.match(textOf(view), /系统默认通过 [+]2/)
   let form = presentation(view)
   const fields = elements(form).filter(e => e.type === 'textarea')
   fields[0].props.onChange({ currentTarget: { value: 'Synthetic reason' } }); fields[1].props.onChange({ currentTarget: { value: 'Synthetic feedback' } })
@@ -62,6 +64,7 @@ test('one latest tail shows this member only; a rating refreshes the whole-team 
   card = cardOf(child(tail, tailHooks)); form = presentation(child(card, cardHooks))
   assert.ok(textOf(form).includes('已评 4/5')); assert.deepEqual(buttons(form).map(e => e.props.children), ['修改评分'])
   assert.equal(textOf(child(red, redHooks)), '29')
+  assert.doesNotMatch(textOf(child(card, cardHooks)), /系统默认通过/)
   original[0].props.onClick(); await flush(); assert.equal(posts.length, 1, 'an old handler cannot submit the saved card again')
   buttons(form)[0].props.onClick(); form = presentation(child(card, cardHooks))
   assert.equal(buttons(form)[3].props['aria-pressed'], true)
