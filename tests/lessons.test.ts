@@ -19,7 +19,7 @@ import { contentDigest } from '../src/interventions.ts'
 import type { LessonsConfig, LessonState } from '../src/lessons.ts'
 import { lessonToolsMissing } from '../src/inject.ts'
 import { TemplateStore } from '../src/store.ts'
-import { encodePointEvent, replayPoints } from '../src/points.ts'
+import { encodePointEvent, GRADUATE_WINDOW_MS, replayPoints } from '../src/points.ts'
 
 const S = 'sess-1'
 const TYPES = ['收', '放', '找', '落', '验', '记', '续']
@@ -1022,6 +1022,53 @@ test('host (§5.17 S2): three owner passes in a row graduate the lesson once (+1
     const graduated = (await request(route, `${BASE}/lessons?session_id=${S}`)).body.points
     assert.equal(graduated.events.filter((e: { kind: string }) => e.kind === 'graduate').length, 1, 'last three are #1, #2, #3: graduates')
     assert.equal(graduated.total, 50 + 3 * 5 + 10, 'five passes scored (three on #1, then #2, #3), then graduation')
+  })
+})
+
+test('host (#129): recent unreviewed failures hold graduation without taking points', async () => {
+  await withHost({}, async (ctx, route, tools, dir) => {
+    const write = (type: string) => tools.get('lesson_write')!.execute({ text: '改动之后先读检查结果。', type }, { agent: agentOf(S) })
+    await result(ctx, 'seed', 'make test')
+    const id = String((await write('找')).id), other = String((await write('验')).id)
+    const file = join(dir, 'db.sqlite3'), hits: number[] = []
+    const db = new DatabaseSync(file)
+    try {
+      const add = db.prepare('INSERT INTO lesson_hits (session_id, template_id, call_id, turn, failed, after_recall, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      const now = Date.now()
+      const row = (session: string, lesson: string, call: string, failed: number, after: number, offset: number) =>
+        Number(add.run(session, lesson, call, 1, failed, after, new Date(now + offset).toISOString()).lastInsertRowid)
+      hits.push(row(S, id, 'live-1', 1, 1, -1000), row(S, id, 'live-2', 1, 1, -1000))
+      row(S, id, 'old', 1, 1, -GRADUATE_WINDOW_MS - 1)
+      row(S, id, 'future', 1, 1, GRADUATE_WINDOW_MS)
+      row(S, id, 'before', 1, 0, -1000)
+      row(S, id, 'success', 0, 1, -1000)
+      row(S, other, 'other-lesson', 1, 1, -1000)
+      row('other-session', id, 'other-session', 1, 1, -1000)
+    } finally { db.close() }
+    const url = BASE + '/lessons/' + id, holds = url + '/graduation-holds'
+    const score = async () => (await request(route, BASE + '/lessons?session_id=' + S)).body.points
+    const check = (hitSeq: number, verdict: string, headers = OWNER_HEADERS) => request(route, holds, 'POST', { hitSeq, verdict }, headers)
+    for (const ref of ['PR 1', 'PR 2', 'PR 3']) assert.equal((await request(route, url + '/verdict', 'POST', { verdict: 'pass', ref })).status, 200)
+    const held = await score()
+    assert.equal(held.total, 59, 'ordinary pass points are unchanged; no graduation bonus or automatic deduction')
+    assert.deepEqual(held.events.map((event: { kind: string }) => event.kind), ['pass', 'pass', 'pass'])
+    const pending = await request(route, holds)
+    assert.equal(pending.status, 200)
+    assert.deepEqual(pending.body.hits.map((row: { seq: number }) => row.seq), hits.slice().reverse())
+    assert.equal((await request(route, holds, 'GET', undefined, HEADLESS_HEADERS)).status, 403)
+    assert.equal((await check(hits[0]!, 'pass', HEADLESS_HEADERS)).status, 403)
+    assert.equal((await request(route, BASE + '/lessons/' + other + '/graduation-holds', 'POST', { hitSeq: hits[0], verdict: 'pass' })).status, 404)
+    assert.equal((await check(hits[0]!, 'fail')).status, 400, 'a confirmed failure must use the existing owner verdict path')
+    assert.deepEqual((await check(hits[0]!, 'pass')).body, { ok: true, duplicate: false, graduated: false })
+    assert.deepEqual(await score(), held, 'review alone adds no points while other holds remain')
+    assert.deepEqual((await check(hits[1]!, 'not-applicable')).body, { ok: true, duplicate: false, graduated: true })
+    const graduated = await score()
+    assert.deepEqual(graduated.events.slice(0, -1), held.events)
+    assert.equal(graduated.events.at(-1).kind, 'graduate')
+    assert.equal(graduated.total, 69)
+    assert.deepEqual((await check(hits[1]!, 'not-applicable')).body, { ok: true, duplicate: true, graduated: false })
+    assert.equal((await check(hits[1]!, 'pass')).status, 409)
+    assert.deepEqual(await score(), graduated)
   })
 })
 

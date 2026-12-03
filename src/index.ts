@@ -55,7 +55,7 @@ import { registerEvidenceReady } from './evidence-ready.ts'
 import { registerSelfCheck } from './self-check.ts'
 import { registerWorkshopSync } from './workshop-sync-host.ts'
 import { DEFAULT_WORKSHOP_SYNC, type WorkshopSyncConfig } from './workshop-sync.ts'
-import { BUILTIN_LESSON_TYPES, DEFAULT_LESSONS_CONFIG, attachVerdict, decideLessonType, lessonChurn, lessonsOf, openCardRound, pinLesson, registerLessons, type LessonsConfig } from './lessons.ts'
+import { BUILTIN_LESSON_TYPES, DEFAULT_LESSONS_CONFIG, attachVerdict, decideLessonType, lessonChurn, lessonsOf, listGraduationHolds, openCardRound, pinLesson, registerLessons, reviewGraduationHit, type LessonsConfig } from './lessons.ts'
 import { replayPoints } from './points.ts'
 import { browserOwnerProof } from './owner-proof.ts'
 
@@ -435,6 +435,20 @@ async function handle(
       // Gate first (conditions 1, 2, 7): same-origin, then the host's browser owner; any failure writes nothing.
       const proof = requireBrowserOwner(req, connection)
       if (!proof.ok) return json(res, proof.status, errorBody(proof.code, proof.error))
+      if (lessonId !== undefined && rest.length === 2 && rest[1] === 'graduation-holds') {
+        const id = decodeURIComponent(lessonId)
+        if (method === 'GET') {
+          const hits = listGraduationHolds(client(), id)
+          if (hits === null) return json(res, 404, errorBody('not-found', 'no such lesson of a session'))
+          return json(res, 200, { hits })
+        }
+        if (method === 'POST') {
+          const body = await readJson(req)
+          const result = reviewGraduationHit(client(), id, body['hitSeq'], body['verdict'], proof.peer.id)
+          if (!result.ok) return json(res, result.code === 'not-found' ? 404 : result.code === 'conflict' ? 409 : 400, errorBody(result.code, result.error))
+          return json(res, 200, result)
+        }
+      }
       if (lessonId !== undefined && rest.length === 2 && rest[1] === 'verdict' && method === 'POST') {
         const body = await readJson(req)
         const result = attachVerdict(client(), decodeURIComponent(lessonId), body['verdict'], body['ref'], body['key'], proof.peer.id)
