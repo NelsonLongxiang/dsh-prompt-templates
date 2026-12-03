@@ -15,12 +15,38 @@ test('confirmed primary empty id is valid; a successful empty ledger is 50 and s
   t.mock.method(globalThis, 'fetch', async (url: unknown) => {
     const path = String(url); calls.push(path)
     if (path.endsWith('/teams')) return json({ teams: [{ id: '', primary: true, canvas: 'canvas/team' }] })
-    if (path === base + '?teamId=') return json({ settings: { canvas: 'canvas/team', router: 'router', members: ['s'] } })
+    if (path === base + '/members?teamId=') return json({ teamId: '', canvas: 'canvas/team', router: 'router', members: [{ sessionId: 'router', role: 'router' }, { sessionId: 's', role: 'member' }] })
     assert.equal(path, base + '/deliverables?teamId='); return json(ledger())
   })
   const load = createDeliveryLoader(), a = load('s'), b = load('s')
   assert.equal(a, b)
   assert.equal((await a)?.total, 50); assert.equal((await b)?.teamId, ''); assert.equal(calls.length, 3)
+})
+test('a host without the light member read falls back to the whole team state', async t => {
+  for (const light of [json({ ok: false }, 404), new Response('<!doctype html>', { status: 200 }), json({ settings: {} })]) {
+    const calls: string[] = []
+    t.mock.method(globalThis, 'fetch', async (url: unknown) => {
+      const path = String(url); calls.push(path.slice(base.length))
+      if (path.endsWith('/teams')) return json({ teams: [{ id: '', canvas: 'canvas/team' }] })
+      if (path.includes('/members')) return light.clone()
+      if (path === base + '?teamId=') return json({ settings: { canvas: 'canvas/team', router: 'router', members: ['s'] } })
+      return json(ledger())
+    })
+    assert.equal((await loadDeliverySnapshot('s'))?.total, 50)
+    assert.deepEqual(calls, ['/teams', '/members?teamId=', '?teamId=', '/deliverables?teamId='])
+  }
+})
+test('the light read never counts a remote member row or a roster for another canvas', async t => {
+  let canvas = 'canvas/team'
+  t.mock.method(globalThis, 'fetch', async (url: unknown) => {
+    const path = String(url)
+    if (path.endsWith('/teams')) return json({ teams: [{ id: '', canvas: 'canvas/team' }] })
+    assert.equal(path, base + '/members?teamId=')
+    return json({ teamId: '', canvas, router: null, members: [{ sessionId: 's', role: 'member', remote: true }] })
+  })
+  assert.equal(await loadDeliverySnapshot('s'), null)
+  canvas = 'canvas/other'
+  assert.equal(await loadDeliverySnapshot('s'), null)
 })
 test('unknown, remote-only or ambiguous membership never falls back to the primary team', async t => {
   let mode = 'unknown', deliveries = 0

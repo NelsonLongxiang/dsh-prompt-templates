@@ -21,7 +21,7 @@ const presentation = (view: any) => { const element = elements(view).find(e => e
 const buttons = (view: any) => elements(view).filter(e => e.type === 'button')
 const reads = (path: string, rows: DeliveryRecord[], status = 200): Response => {
   if (path.endsWith('/teams')) return json({ teams: [{ id: '', primary: true, canvas: 'canvas/team' }] })
-  if (!path.includes('/deliverables')) return json({ settings: { canvas: 'canvas/team', router: 'r', members: ['s'] } })
+  if (!path.includes('/deliverables')) return json({ canvas: 'canvas/team', router: 'r', members: [{ sessionId: 's', role: 'member' }] })
   return json({ ok: status === 200, deliverables: rows, conflicts: [] }, status)
 }
 
