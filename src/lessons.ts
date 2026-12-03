@@ -34,7 +34,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { extractFeatures, exitCodeOf, structuredExitCode } from './event-features.ts'
 import type { ObservationFeatures, ToolOutcomeProbe } from './event-features.ts'
 import { contentDigest } from './interventions.ts'
-import { encodePointEvent, graduatesOnPass, replayPoints } from './points.ts'
+import { encodePointEvent, graduatesOnPass, GRADUATE_WINDOW_MS, replayPoints } from './points.ts'
 import type { TemplateStore } from './store.ts'
 import { objectParameters, registerWhenToolsReady, withOutput } from './tool-registry.ts'
 
@@ -235,7 +235,7 @@ export interface CueRow extends CueFeatures {
   readonly created_at: string
 }
 
-export type LessonLogKind = 'prompted' | 'written' | 'superseded' | 'recalled' | 'pinned-loaded' | 'card-injected' | 'round-closed' | 'round-missed' | 'round-na' | 'type-proposed' | 'type-decided' | 'round-verdict' | 'self-pinned' | 'self-unpinned' | 'owner-unpinned' | 'delivered' | 'point-event'
+export type LessonLogKind = 'prompted' | 'written' | 'superseded' | 'recalled' | 'pinned-loaded' | 'card-injected' | 'round-closed' | 'round-missed' | 'round-na' | 'type-proposed' | 'type-decided' | 'round-verdict' | 'self-pinned' | 'self-unpinned' | 'owner-unpinned' | 'delivered' | 'point-event' | 'hit-review'
 
 /** How a recall round ended: the recalled lesson rewritten, a new lesson written, or nothing by the deadline. */
 export type RoundOutcome = 'updated' | 'written' | 'none'
@@ -463,6 +463,27 @@ export class LessonStore {
       latest = { ...parsed, at: row.at }
     }
     return { pass, fail, latest }
+  }
+
+  /** The review window is (now − 14 days, now], matching the prior rolling cutoff. */
+  pendingGraduationHits(sessionId: string, templateId: string, now: string, limit: number): Array<{ seq: number; turn: number | null; at: string }> {
+    const since = new Date(Date.parse(now) - GRADUATE_WINDOW_MS).toISOString()
+    return this.#db.prepare(`SELECT h.seq, h.turn, h.at FROM lesson_hits h
+      WHERE h.session_id = ? AND h.template_id = ? AND h.failed = 1 AND h.after_recall = 1 AND h.at > ? AND h.at <= ?
+      AND NOT EXISTS (SELECT 1 FROM lesson_log r WHERE r.session_id = h.session_id AND r.template_id = h.template_id
+        AND r.kind = 'hit-review' AND r.origin_ref = CAST(h.seq AS TEXT))
+      ORDER BY h.seq DESC LIMIT ?`).all(sessionId, templateId, since, now, limit) as Array<{ seq: number; turn: number | null; at: string }>
+  }
+
+  graduationHit(sessionId: string, templateId: string, seq: number): { at: string; turn: number | null } | undefined {
+    return this.#db.prepare('SELECT at, turn FROM lesson_hits WHERE session_id = ? AND template_id = ? AND seq = ? AND failed = 1 AND after_recall = 1')
+      .get(sessionId, templateId, seq) as { at: string; turn: number | null } | undefined
+  }
+
+  hitReview(sessionId: string, templateId: string, seq: number): string | undefined {
+    const row = this.#db.prepare(`SELECT origin FROM lesson_log WHERE session_id = ? AND template_id = ?
+      AND kind = 'hit-review' AND origin_ref = ? ORDER BY seq DESC LIMIT 1`).get(sessionId, templateId, String(seq)) as { origin: string } | undefined
+    return row?.origin.split(':', 1)[0]
   }
 
   /** Note one call that matched a lesson's cue: whether it failed, and whether the lesson had been recalled by then. */
@@ -808,15 +829,47 @@ export function attachVerdict(store: TemplateStore, templateId: string, verdict:
     const seq = store.lessons.record({ session_id: cue.session_id, kind: 'round-verdict', template_id: templateId, turn: null, origin: `${verdict}:${text}`, origin_ref: round === undefined ? null : String(round.seq), content_sha256: null })
     const auditRef = `verdict:${String(seq)}` + (operator === undefined ? '' : `;by=${oneLineText(operator)}`)
     store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent(verdict, text, idempotencyKey ?? `verdict-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
-    // Graduation is this lesson's, not the session's: its own events so far plus the pass just recorded. Once.
-    if (verdict === 'pass') {
-      const mine = replayPoints(store.lessons.pointEvents(cue.session_id, templateId)).events
-      const now = new Date().toISOString()
-      if (graduatesOnPass(mine, now)) {
-        store.lessons.record({ session_id: cue.session_id, kind: 'point-event', template_id: templateId, turn: null, origin: encodePointEvent('graduate', templateId, `graduate-${String(seq)}`), origin_ref: auditRef, content_sha256: null })
-      }
-    }
+    if (verdict === 'pass') maybeGraduate(store, cue.session_id, templateId, seq, auditRef, new Date().toISOString())
     return { ok: true, id: templateId, round: round?.seq ?? null, verdict, ref: text, duplicate: false }
+  })
+}
+
+function maybeGraduate(store: TemplateStore, sessionId: string, templateId: string, seq: number, auditRef: string, now: string): boolean {
+  const events = replayPoints(store.lessons.pointEvents(sessionId, templateId)).events
+  if (!graduatesOnPass(events, now) || store.lessons.pendingGraduationHits(sessionId, templateId, now, 1).length !== 0) return false
+  store.lessons.record({ session_id: sessionId, kind: 'point-event', template_id: templateId, turn: null,
+    origin: encodePointEvent('graduate', templateId, 'graduate-' + seq), origin_ref: auditRef, content_sha256: null })
+  return true
+}
+
+/** Exposed only behind the existing browser-owner gate. No action output or arguments are returned. */
+export function listGraduationHolds(store: TemplateStore, templateId: string, now = new Date().toISOString()) {
+  const lesson = store.get(templateId)
+  if (lesson?.scope !== 'session' || !lesson.session_id || store.lessons.cue(templateId)?.session_id !== lesson.session_id) return null
+  return store.lessons.pendingGraduationHits(lesson.session_id, templateId, now, 100)
+}
+
+type HitReviewResult = { ok: true; duplicate: boolean; graduated: boolean } | { ok: false; code: 'not-found' | 'bad-request' | 'conflict'; error: string }
+
+/** Adjudicate a single hold, never changing the hit or issuing a second pass/penalty. */
+export function reviewGraduationHit(store: TemplateStore, templateId: string, hitSeq: unknown, verdict: unknown, operator: string, now = new Date().toISOString()): HitReviewResult {
+  if (typeof hitSeq !== 'number' || !Number.isSafeInteger(hitSeq) || hitSeq < 1 || (verdict !== 'pass' && verdict !== 'not-applicable')) {
+    return { ok: false, code: 'bad-request', error: 'expected a positive hitSeq and verdict pass or not-applicable' }
+  }
+  return store.transaction((): HitReviewResult => {
+    const lesson = store.get(templateId), sessionId = lesson?.session_id
+    const notFound = { ok: false, code: 'not-found', error: 'no such graduation hit for this lesson' } as const
+    if (lesson?.scope !== 'session' || !sessionId || store.lessons.cue(templateId)?.session_id !== sessionId) return notFound
+    const hit = store.lessons.graduationHit(sessionId, templateId, hitSeq)
+    if (hit === undefined) return notFound
+    const existing = store.lessons.hitReview(sessionId, templateId, hitSeq)
+    if (existing !== undefined) return existing === verdict ? { ok: true, duplicate: true, graduated: false }
+      : { ok: false, code: 'conflict', error: 'this hit already has a review' }
+    const nowMs = Date.parse(now), at = Date.parse(hit.at)
+    if (!(at > nowMs - GRADUATE_WINDOW_MS && at <= nowMs)) return notFound
+    const seq = store.lessons.record({ session_id: sessionId, kind: 'hit-review', template_id: templateId, turn: hit.turn,
+      origin: verdict + ':by=' + oneLineText(operator), origin_ref: String(hitSeq), content_sha256: null })
+    return { ok: true, duplicate: false, graduated: maybeGraduate(store, sessionId, templateId, seq, 'hit-review:' + seq, now) }
   })
 }
 
