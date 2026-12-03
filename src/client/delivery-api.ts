@@ -31,6 +31,27 @@ async function get(path: string): Promise<unknown> {
   return response.json()
 }
 
+/** Canvas and local session ids of one team, from the light member read; null when it is absent or unreadable. */
+async function lightRoster(teamId: string): Promise<{ canvas: unknown; ids: unknown[] } | null> {
+  try {
+    const body = await get('/members?teamId=' + encodeURIComponent(teamId))
+    if (!object(body) || !string(body.canvas) || (body.router !== null && !string(body.router)) || !Array.isArray(body.members)) return null
+    const ids: unknown[] = [body.router]
+    for (const member of body.members) {
+      if (!object(member) || !string(member.sessionId)) return null
+      if (member.remote !== true) ids.push(member.sessionId)
+    }
+    return { canvas: body.canvas, ids }
+  } catch { return null }
+}
+
+/** The same two facts from the whole team state, for hosts without the light read (a2a 0.8.6 and older). */
+async function fullRoster(teamId: string): Promise<{ canvas: unknown; ids: unknown[] } | null> {
+  const state = await get('?teamId=' + encodeURIComponent(teamId))
+  if (!object(state) || !object(state.settings) || !strings(state.settings.members)) return null
+  return { canvas: state.settings.canvas, ids: [state.settings.router, ...state.settings.members] }
+}
+
 /** Confirm local canvas membership, including the known primary id ''. Never choose a default team. */
 export async function deliveryTeam(sessionId: string): Promise<string | null> {
   const body = await get('/teams')
@@ -41,9 +62,9 @@ export async function deliveryTeam(sessionId: string): Promise<string | null> {
     if (typeof row.id !== 'string' || ids.has(row.id)) return null
     ids.add(row.id)
     if (!string(row.canvas)) continue
-    const state = await get('?teamId=' + encodeURIComponent(row.id))
-    if (!object(state) || !object(state.settings) || state.settings.canvas !== row.canvas || !strings(state.settings.members)) return null
-    if (state.settings.router === sessionId || state.settings.members.includes(sessionId)) matches.push(row.id)
+    const roster = await lightRoster(row.id) ?? await fullRoster(row.id)
+    if (roster === null || roster.canvas !== row.canvas) return null
+    if (roster.ids.includes(sessionId)) matches.push(row.id)
   }
   return matches.length === 1 ? matches[0]! : null
 }
