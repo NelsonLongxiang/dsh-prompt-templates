@@ -67,6 +67,7 @@ function peerSlotSpec(file: string, slot: string): { kind: string, scope: string
 
 const PEER_SLOTS = {
   'shell.overlay': 'node_modules/@deepseek-ai/dsh-client-ui-layout/lib/types/client/index.d.ts',
+  'conversation.input.left': 'node_modules/@deepseek-ai/dsh-client-ui-conversation/lib/types/client/contract/slots.d.ts',
   'conversation.input.right': 'node_modules/@deepseek-ai/dsh-client-ui-conversation/lib/types/client/contract/slots.d.ts',
   'conversation.input.dock': 'node_modules/@deepseek-ai/dsh-client-ui-conversation/lib/types/client/contract/slots.d.ts',
   'sidebar.right.pane.tab': 'node_modules/@deepseek-ai/dsh-client-ui-sidebar-right/lib/types/client/contract/slots.d.ts',
@@ -429,8 +430,8 @@ test('client plugin loads against pinned slots plus documented turnTail, locale,
     assert.equal(typeof recall.loadRecalls, 'function')
     assert.throws(() => slots.inject('not-a-declared-slot', () => undefined), /not declared/)
     const composer = core.entries('conversation.input.right')
-    // The panel button and (S3a) the session RSI badge share the composer's right slot; the badge also has a dock twin
-    // for narrow composers, and the plugin picks one of the two by width.
+    // S4 uses the existing left/right slots and preserves the independent panel button and narrow dock.
+    assert.deepEqual(core.entries('conversation.input.left').map(entry => entry.options.id), ['prompt-templates-delivery-score'])
     assert.deepEqual(composer.map(entry => entry.options.id).sort(), ['prompt-templates', 'prompt-templates-rsi-score'])
     assert.deepEqual(core.entries('conversation.input.dock').map(entry => entry.options.id), ['prompt-templates-rsi-score'])
     const score = composer.find(entry => entry.options.id === 'prompt-templates-rsi-score')?.inject?.() as { delivery: unknown; subscribeScore: (id: string, cb: () => void) => () => void }

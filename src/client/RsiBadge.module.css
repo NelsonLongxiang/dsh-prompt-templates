@@ -26,3 +26,88 @@
   border-radius: 50%;
   background: var(--dsw-alias-brand-primary, #2466d9);
 }
+.badge[data-gray="true"] .dot { background: #7b8290; }
+
+/* This is a reserved, non-interactive toolbar item, not an overlay. */
+.orb {
+  position: relative;
+  isolation: isolate;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  inline-size: 36px;
+  block-size: 36px;
+  color: #fff;
+  font: 700 13px/1 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
+  pointer-events: none;
+  overflow: clip;
+  overflow-clip-margin: 1px;
+  --orb-edge: #8dc6ff;
+  --orb-empty: #18273d;
+  --orb-top: #59bbff;
+  --orb-bottom: #124cac;
+}
+.orb[data-tone="red"] {
+  --orb-edge: #ffaca7;
+  --orb-empty: #381d27;
+  --orb-top: #ff8e7a;
+  --orb-bottom: #ab213f;
+}
+.orb[data-tone="gray"] {
+  --orb-edge: #b2b9c6;
+  --orb-empty: #424957;
+}
+.glass {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--orb-edge);
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--orb-empty);
+  box-shadow: 0 0 0 1px #242936, inset 0 0 6px #101521;
+}
+.glass::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(ellipse at 33% 16%, #ffffff66, transparent 48%);
+}
+.liquid {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 0;
+  background: linear-gradient(var(--orb-top), var(--orb-bottom));
+  transition: height 380ms ease-out;
+}
+.number {
+  position: relative;
+  border-radius: 999px;
+  padding: 2px 3px;
+  background: #111727;
+}
+.pop {
+  position: absolute;
+  inset-block-start: 2px;
+  inset-inline-end: 0;
+  padding: 1px 3px;
+  border-radius: 8px;
+  background: #151b28;
+  color: #ffc3c4;
+  font-size: 10px;
+  white-space: nowrap;
+  animation: score-rise 1000ms ease-out both;
+}
+.pop[data-gain="true"] { color: #c3ffd9; }
+@keyframes score-rise {
+  0% { opacity: 0; transform: translateY(7px); }
+  15%, 55% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(-2px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .liquid { transition: none; }
+  .pop { display: none; animation: none; }
+}

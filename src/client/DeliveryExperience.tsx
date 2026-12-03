@@ -8,14 +8,16 @@ import { deliveryScoreVersion, sameDeliveryScore } from './delivery-action.ts'
 import { isOwnerScore, latestCompletedTurn, type DeliveryRating, type DeliveryRecord, type DeliveryResult } from './delivery-experience.ts'
 import { useDeliveries } from './use-deliveries.ts'
 import { DeliverableCard } from './DeliverableCard.tsx'
+import { ScoreOrb } from './ScoreOrb.tsx'
 import css from './RsiBadge.module.css'
 
 type Locale = PropsLocale<'promptTemplates'>
 export interface DeliveryInjected { readonly delivery: DeliveryFace }
-export function DeliveryRedBadge({ sessionId, delivery, t }: Locale & DeliveryInjected & { sessionId: string }) {
+export function DeliveryRedBadge({ sessionId, delivery, t, orb = false }: Locale & DeliveryInjected & { sessionId: string; orb?: boolean }) {
   const { value } = useDeliveries(sessionId, delivery)
   if (!value) return null
   const label = t('delivery.total').replace('{score}', String(value.total))
+  if (orb) return <ScoreOrb key={value.teamId} total={value.total} label={label} tone="red" />
   return <span className={css.badge} role="status" title={label} aria-label={label}>
     <span className={css.redDot} aria-hidden="true" /><span aria-hidden="true">{value.total}</span>
   </span>
