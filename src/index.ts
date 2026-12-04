@@ -25,6 +25,7 @@
  *   GET    /plugins/dsh-prompt-templates/interventions?session_id=&since=&source=&limit= → { items, schema } (read-only, v9)
  *   POST   /plugins/dsh-prompt-templates/interventions/manual       → { intervention } (the panel's insert/send/interject)
  *   GET    /plugins/dsh-prompt-templates/lessons?session_id=        → { items, points, log, schema } (read-only, v11; no lesson text; points = the session's RSI score, §5.17)
+ *   GET    /plugins/dsh-prompt-templates/lessons/summary?session_id=[&limit=] → { schema, session_id, counts, updated_at, recent } (read-only per-seat summary; accepts browser owner or audited owner delegate, #95)
  *   PATCH  /plugins/dsh-prompt-templates/lessons/:template_id       { pinned } → { id, pinned } (the owner pins; phase 2)
  *   GET    /plugins/dsh-prompt-templates/version                    → { name, version, schema, loaded_at, features } (B5b; read-only)
  *   POST   /plugins/dsh-prompt-templates/lessons/:template_id/verdict { verdict, ref } → { id, round, verdict, ref } (B3b; owner only, never closes a round)
@@ -55,9 +56,9 @@ import { registerEvidenceReady } from './evidence-ready.ts'
 import { registerSelfCheck } from './self-check.ts'
 import { registerWorkshopSync } from './workshop-sync-host.ts'
 import { DEFAULT_WORKSHOP_SYNC, type WorkshopSyncConfig } from './workshop-sync.ts'
-import { BUILTIN_LESSON_TYPES, DEFAULT_LESSONS_CONFIG, attachVerdict, decideLessonType, lessonChurn, lessonsOf, listGraduationHolds, openCardRound, pinLesson, registerLessons, reviewGraduationHit, type LessonsConfig } from './lessons.ts'
+import { BUILTIN_LESSON_TYPES, DEFAULT_LESSONS_CONFIG, LESSON_SUMMARY_RECENT_MAX, attachVerdict, decideLessonType, lessonChurn, lessonSummaryOf, lessonsOf, listGraduationHolds, openCardRound, pinLesson, registerLessons, reviewGraduationHit, type LessonsConfig } from './lessons.ts'
 import { replayPoints } from './points.ts'
-import { browserOwnerProof } from './owner-proof.ts'
+import { browserOwnerProof, hasOwnerDelegateHeader, ownerDelegateProof } from './owner-proof.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -280,7 +281,7 @@ export function apply(ctx: Context, config: Config): void {
           const agents = registry?.list?.()
           return agents ? { running: agents.filter(a => a.status === 'running').length, live: agents.length } : { running: null, live: null }
         } catch { return { running: null, live: null } }
-      }, previewSystem, workshop.status, () => { try { return ctx.get('connection') } catch { return undefined } }) },
+      }, previewSystem, workshop.status, () => { try { return ctx.get('connection') } catch { return undefined } }, () => { try { return (ctx.get as (name: string) => unknown)('a2aOwnerDelegate') } catch { return undefined } }) },
     }), 'prompt-templates: api routes')
   }
   registerRoutes()
@@ -318,6 +319,7 @@ async function handle(
   systemPreview?: (sessionId: string) => SystemPromptPreview,
   workshopStatus?: ReturnType<typeof registerWorkshopSync>['status'],
   connection: () => unknown = () => undefined,
+  ownerDelegate: () => unknown = () => undefined,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://x')
   const segments = url.pathname.split('/').filter(part => part !== '')
@@ -421,6 +423,35 @@ async function handle(
         // §5.17: the session's RSI score, replayed from every point event (not only the log window below).
         const points = replayPoints(store.lessons.pointEvents(sessionId))
         return json(res, 200, { schema: SCHEMA_VERSION, items, types, cards: store.lessons.cardStats(sessionId), points, log: store.lessons.log(sessionId, Number(url.searchParams.get('limit') ?? 100)) })
+      }
+      // #95 / a2a-net#951 S6: minimal read-only per-seat lesson summary (counts + capped metadata, never lesson body).
+      // Accepts either an upstream-verified audited owner delegate (X-DSH-Owner-Delegate) or the same-origin browser owner.
+      if (rest.length === 1 && rest[0] === 'summary') {
+        if (method !== 'GET') return json(res, 405, errorBody('method-not-allowed', `${method} ${url.pathname}`))
+        const sessions = url.searchParams.getAll('session_id')
+        const rawSession = sessions[0]
+        if (sessions.length !== 1 || rawSession === undefined || rawSession === '' || rawSession !== rawSession.trim() || rawSession.length > 256) {
+          return json(res, 400, errorBody('bad-request', 'one non-empty session_id is required'))
+        }
+        const limits = url.searchParams.getAll('limit')
+        let limit: number | undefined
+        if (limits.length > 1) return json(res, 400, errorBody('bad-request', 'at most one limit is allowed'))
+        if (limits.length === 1) {
+          const rawLimit = limits[0]!
+          if (!/^[1-9]\d*$/.test(rawLimit)) return json(res, 400, errorBody('bad-request', 'limit must be a positive integer'))
+          const parsed = Number.parseInt(rawLimit, 10)
+          if (!Number.isSafeInteger(parsed) || parsed < 1) return json(res, 400, errorBody('bad-request', 'limit must be a positive integer'))
+          limit = Math.min(LESSON_SUMMARY_RECENT_MAX, parsed)
+        }
+        const headers = req.headers ?? {}
+        if (hasOwnerDelegateHeader(headers)) {
+          const proof = ownerDelegateProof(ownerDelegate(), { method, url: req.url, headers }, { action: 'lesson.read', sessionId: rawSession })
+          if (!proof.ok) return json(res, proof.status, errorBody(proof.code, proof.error))
+        } else {
+          const proof = requireBrowserOwner({ headers }, connection)
+          if (!proof.ok) return json(res, proof.status, errorBody(proof.code, proof.error))
+        }
+        return json(res, 200, { schema: SCHEMA_VERSION, ...lessonSummaryOf(client(), rawSession, limit === undefined ? undefined : { limit }) })
       }
       // Phase 2: the owner pins a lesson; it is loaded at the session's next start, resume or compaction.
       const lessonId = rest[0]
@@ -638,3 +669,7 @@ function errorBody(code: string, message: string): unknown {
 
 export { TemplateStore, TemplateRuleError } from './store.ts'
 export type { TemplateRow } from './store.ts'
+export { lessonSummaryOf, LESSON_SUMMARY_RECENT_DEFAULT, LESSON_SUMMARY_RECENT_MAX } from './lessons.ts'
+export type { LessonSummary, LessonSummaryRecentItem } from './lessons.ts'
+export { OWNER_DELEGATE_HEADER, hasOwnerDelegateHeader, ownerDelegateProof } from './owner-proof.ts'
+export type { OwnerDelegateAction, OwnerDelegateCheckContext, OwnerDelegateProof, OwnerDelegateVerifier } from './owner-proof.ts'
