@@ -53,3 +53,81 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     return unavailable()
   }
 }
+
+/** Owner-delegate HTTP header shared with dsh-open-a2a-net user scope (#95 / a2a-net#951 S6). */
+export const OWNER_DELEGATE_HEADER = 'x-dsh-owner-delegate'
+
+/** Dedicated read-only actions a delegated caller may ask this plugin to verify. */
+export type OwnerDelegateAction = 'lesson.read'
+
+/** Server-bound action and target session passed to the upstream owner-delegate verifier. */
+export interface OwnerDelegateCheckContext {
+  readonly action: OwnerDelegateAction
+  readonly sessionId: string
+}
+
+export type OwnerDelegateProof =
+  | { readonly ok: true; readonly delegate: { readonly id: string; readonly name: string } }
+  | {
+      readonly ok: false
+      readonly status: 400 | 401 | 403 | 503
+      readonly code: 'owner-delegate' | 'owner-delegate-scope' | 'owner-delegate-unavailable' | 'on-behalf-of'
+      readonly error: string
+    }
+
+/**
+ * Structurally typed upstream owner-delegate verifier service (provided by the host / a2a plugin).
+ * Token validity, revocation, expiry, action/session scope, and mandatory audit logging stay in that
+ * authoritative service: this plugin never reads delegate credential files or invents its own auth/audit.
+ */
+export interface OwnerDelegateVerifier {
+  verify(
+    request: Pick<IncomingMessage, 'method' | 'url' | 'headers'>,
+    context: OwnerDelegateCheckContext,
+  ): OwnerDelegateProof
+}
+
+const DELEGATE_ERROR_STATUSES = new Set([400, 401, 403, 503])
+const DELEGATE_ERROR_CODES = new Set(['owner-delegate', 'owner-delegate-scope', 'owner-delegate-unavailable', 'on-behalf-of'])
+
+const delegateUnavailable = (): OwnerDelegateProof => ({
+  ok: false,
+  status: 503,
+  code: 'owner-delegate-unavailable',
+  error: '当前 DSH 的属主委托鉴权与审计服务不可用，未执行操作；请升级或恢复上游属主委托服务后重试。',
+})
+
+/** True whenever the request carries an owner-delegate header (even empty/malformed, so it never silently falls back). */
+export function hasOwnerDelegateHeader(headers: Pick<IncomingMessage, 'headers'>['headers']): boolean {
+  return headers[OWNER_DELEGATE_HEADER] !== undefined
+}
+
+/**
+ * Verify an owner-delegate request through the upstream authoritative verifier.
+ * Fails closed (503) if the verifier is absent, malformed, returns an unexpected shape, or throws.
+ */
+export function ownerDelegateProof(
+  verifier: unknown,
+  request: Pick<IncomingMessage, 'method' | 'url' | 'headers'>,
+  context: OwnerDelegateCheckContext,
+): OwnerDelegateProof {
+  try {
+    if (verifier === null || typeof verifier !== 'object') return delegateUnavailable()
+    const svc = verifier as OwnerDelegateVerifier
+    if (typeof svc.verify !== 'function') return delegateUnavailable()
+    const result = svc.verify(request, context)
+    if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') return delegateUnavailable()
+    if (result.ok) {
+      const id = result.delegate?.id
+      const name = result.delegate?.name
+      if (typeof id !== 'string' || id === '' || typeof name !== 'string' || name === '') return delegateUnavailable()
+      return { ok: true, delegate: { id, name } }
+    }
+    if (!DELEGATE_ERROR_STATUSES.has(result.status) || !DELEGATE_ERROR_CODES.has(result.code) || typeof result.error !== 'string' || result.error === '') {
+      return delegateUnavailable()
+    }
+    return { ok: false, status: result.status, code: result.code, error: result.error }
+  } catch {
+    return delegateUnavailable()
+  }
+}

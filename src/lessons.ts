@@ -583,6 +583,83 @@ export function lessonsOf(store: TemplateStore, sessionId: string): LessonView[]
   }).sort((a, b) => order(a) - order(b) || a.key.localeCompare(b.key))
 }
 
+/** Default number of recent lesson metadata items returned by {@link lessonSummaryOf} (#95). */
+export const LESSON_SUMMARY_RECENT_DEFAULT = 10
+/** Hard ceiling on recent lesson metadata items returned by {@link lessonSummaryOf} (#95). */
+export const LESSON_SUMMARY_RECENT_MAX = 20
+
+/** One recent lesson metadata entry in {@link LessonSummary}: never includes prompt body, raw log, or evidence text. */
+export interface LessonSummaryRecentItem {
+  readonly id: string
+  readonly key: string
+  readonly type: string | null
+  readonly index: number | null
+  readonly version: string | null
+  readonly outcome: LessonOutcomeTag | null
+  readonly updated_at: string
+}
+
+/**
+ * Minimal read-only per-seat lesson summary projection (#95 / a2a-net#951 S6):
+ * counts (total / right / wrong / untagged) matched strictly against each lesson's current content digest,
+ * latest template `updated_at`, and a capped, deterministically ordered list of recent metadata rows.
+ */
+export interface LessonSummary {
+  readonly session_id: string
+  readonly counts: {
+    readonly total: number
+    readonly right: number
+    readonly wrong: number
+    readonly untagged: number
+  }
+  readonly updated_at: string | null
+  readonly recent: readonly LessonSummaryRecentItem[]
+}
+
+/** Project one seat's lessons into the minimal read-only summary (#95). Never returns another seat's data or lesson text. */
+export function lessonSummaryOf(store: TemplateStore, sessionId: string, options?: { readonly limit?: number }): LessonSummary {
+  const target = String(sessionId)
+  if (target.trim() === '') {
+    return { session_id: target, counts: { total: 0, right: 0, wrong: 0, untagged: 0 }, updated_at: null, recent: [] }
+  }
+  const rawLimit = options?.limit
+  const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+    ? Math.min(LESSON_SUMMARY_RECENT_MAX, Math.max(1, Math.trunc(rawLimit)))
+    : LESSON_SUMMARY_RECENT_DEFAULT
+  const rows: LessonSummaryRecentItem[] = store.list('session', target).flatMap((t): LessonSummaryRecentItem[] => {
+    const m = LESSON_NAME.exec(t.name)
+    if (m === null) return []
+    const key = m[1]!
+    const legacy = LEGACY_INDEX.test(key)
+    const outcome = store.lessons.outcome(t.id, contentDigest(t.content))
+    return [{
+      id: t.id,
+      key,
+      type: legacy ? null : key,
+      index: legacy ? Number(key) : null,
+      version: t.version ?? null,
+      outcome,
+      updated_at: t.updated_at,
+    }]
+  })
+  let right = 0
+  let wrong = 0
+  let untagged = 0
+  for (const row of rows) {
+    if (row.outcome === 'right') right += 1
+    else if (row.outcome === 'wrong') wrong += 1
+    else untagged += 1
+  }
+  // Sort newest updated_at first; tie-break within the same second by stable key then id.
+  rows.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || a.key.localeCompare(b.key) || a.id.localeCompare(b.id))
+  return {
+    session_id: target,
+    counts: { total: rows.length, right, wrong, untagged },
+    updated_at: rows[0]?.updated_at ?? null,
+    recent: rows.slice(0, limit),
+  }
+}
+
 /** The types this session may write: the built-ins plus the proposals the owner approved. */
 export function allowedTypes(store: TemplateStore, sessionId: string): string[] {
   return [...BUILTIN_LESSON_TYPES.map(t => t.name), ...store.lessons.types(sessionId).filter(t => t.status === 'approved').map(t => t.name)]

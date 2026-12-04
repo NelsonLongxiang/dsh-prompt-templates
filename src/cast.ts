@@ -16,6 +16,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import { PLUGIN_CALLERS, contentDigest, type InterventionSource, type InterventionView } from './interventions.ts'
 import type { LibraryCard, TemplateStore } from './store.ts'
+import { lessonSummaryOf, type LessonSummary } from './lessons.ts'
 import type { SelfCheckRow } from './self-check.ts'
 import { expandTemplateVariables } from './variables.ts'
 import { EVIDENCE_QUEUE_MAX, type EvidenceRow, type EvidenceState } from './evidence-ready.ts'
@@ -63,6 +64,8 @@ export type CastWithdrawResult = { ok: true; withdrawn: boolean } | { ok: false;
 export interface PromptTemplatesService {
   library(): LibraryCard[]
   templates(sessionId: string): LibraryCard[]
+  /** Minimal read-only per-seat lesson summary (#95 / a2a-net#951 S6): counts + capped metadata, never lesson body text. */
+  lessonSummary(sessionId: string, options?: { readonly limit?: number }): LessonSummary
   interventions(filter?: { sessionId?: string; since?: string; source?: InterventionSource; limit?: number }): InterventionView[]
   castEnabled(): boolean
   /**
@@ -171,6 +174,7 @@ export function registerCast(ctx: Context, store: () => TemplateStore, enabled: 
     constructor(c: Context) { super(c, SERVICE_NAME) }
     library(): LibraryCard[] { return store().library() }
     templates(sessionId: string): LibraryCard[] { return store().library().filter(card => card.scope === 'session' && card.session_id === sessionId) }
+    lessonSummary(sessionId: string, options?: { readonly limit?: number }): LessonSummary { return lessonSummaryOf(store(), String(sessionId), options) }
     interventions(filter: { sessionId?: string; since?: string; source?: InterventionSource; limit?: number } = {}): InterventionView[] { return store().interventions.list(filter) }
     castEnabled(): boolean { return enabled() }
     castCapabilities(): { modes: readonly string[]; origin: boolean; confirmedDelivery: boolean } { return { modes: ['insert', 'queue'], origin: true, confirmedDelivery: true } }
