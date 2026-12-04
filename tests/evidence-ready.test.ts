@@ -213,3 +213,76 @@ test('#81: a reference that waited more than 24 hours without a step expires and
     } finally { store.close() }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('#81 idle restart reconciliation: pre-restart prepared rows settle to unknown on idle readback/repeat before any pre-step, even with cast off, and never jam queue capacity', async () => {
+  const first = await harness(true)
+  let preparedTicketId = ''
+  let preparedId = ''
+  try {
+    const a2a = await first.callerCtx(A2A)
+    // Fill 16 distinct tickets (EVIDENCE_QUEUE_MAX) and prepare the first 3 in process 1; leave the rest queued.
+    for (let i = 1; i <= 16; i += 1) {
+      const r = a2a.promptTemplates.evidenceReady({ sessionId: 's1', ...REF, ticketId: `T-${String(i)}` }) as { ok: true; id: string }
+      assert.equal(r.ok, true)
+    }
+    assert.equal((a2a.promptTemplates.evidenceReady({ sessionId: 's1', ...REF, ticketId: 'T-17' }) as { code: string }).code, 'full')
+    const deliveredMsgs = first.ours(await first.preStep('s1', 1, 1))
+    assert.equal(deliveredMsgs.length, 1)
+    assert.equal(deliveredMsgs[0]!.source?.items?.length, 3)
+    const firstPrepared = deliveredMsgs[0]!.source!.items![0] as { id: string; ticket_id: string }
+    preparedId = firstPrepared.id
+    preparedTicketId = firstPrepared.ticket_id
+    // Same process: reading status before next pre-step MUST keep those 3 as 'prepared' (not prematurely unknown).
+    const sameProc = statusOf(a2a).filter(r => r.state === 'prepared')
+    assert.equal(sameProc.length, 3)
+  } catch (error) { await first.dispose(); throw error }
+  await first.close()
+
+  // Restart with cast OFF first: idle readback still honestly reconciles pre-restart prepared rows to 'unknown',
+  // while queued rows stay 'queued' (never marked seen/persisted without a real wake + pre-step).
+  const offRestart = await harness(false, first.dir)
+  try {
+    const a2aOff = await offRestart.callerCtx(A2A)
+    const items = statusOf(a2aOff)
+    assert.equal(items.filter(r => r.state === 'unknown').length, 3)
+    assert.equal(items.filter(r => r.state === 'prepared').length, 0)
+    assert.equal(items.filter(r => r.state === 'queued').length, 13)
+    assert.equal((a2aOff.promptTemplates.evidenceReady({ sessionId: 's1', ...REF, ticketId: preparedTicketId }) as { code: string }).code, 'disabled')
+  } catch (error) { await offRestart.dispose(); throw error }
+  await offRestart.close()
+
+  // Restart with cast ON: before ANY pre-step, repeating the prepared ticket returns existing state 'unknown' (not 'prepared' or 'queued'),
+  // and the 3 settled 'unknown' slots free capacity so T-17 queues cleanly instead of failing 'full'!
+  const onRestart = await harness(true, first.dir)
+  try {
+    const a2aOn = await onRestart.callerCtx(A2A)
+    assert.deepEqual(a2aOn.promptTemplates.evidenceReady({ sessionId: 's1', ...REF, ticketId: preparedTicketId }), {
+      ok: true, id: preparedId, state: 'unknown', created: false,
+    })
+    assert.equal((a2aOn.promptTemplates.evidenceReady({ sessionId: 's1', ...REF, ticketId: 'T-17' }) as { ok: true; state: string; created: boolean }).ok, true)
+    assert.equal(onRestart.ours(await onRestart.preStep('s1', 2, 1)).some(m => m.source?.items?.some(i => i.id === preparedId)), false)
+  } finally { await onRestart.dispose() }
+})
+
+test('#81 idle expiry reconciliation: expired queued rows settle to expired on idle readback and free queue capacity without a pre-step', async () => {
+  const h = await harness(true)
+  try {
+    const a2a = await h.callerCtx(A2A)
+    const oldAt = new Date(Date.now() - (24 * HOUR + 1_000)).toISOString()
+    const freshAt = new Date(Date.now() - 60_000).toISOString()
+    const direct = new TemplateStore(h.dbPath)
+    try {
+      for (let i = 1; i <= 16; i += 1) {
+        direct.evidence.offer({ sessionId: 's-idle', ...REF, ticketId: `T-old-${String(i)}`, caller: A2A }, i <= 15 ? oldAt : freshAt)
+      }
+    } finally { direct.close() }
+    // Idle session readback settles the 15 expired rows to 'expired' while leaving the 1 fresh row 'queued'.
+    const items = statusOf(a2a, 's-idle')
+    assert.equal(items.filter(r => r.state === 'expired').length, 15)
+    assert.equal(items.filter(r => r.state === 'queued').length, 1)
+    assert.equal(items.filter(r => r.state === 'persisted').length, 0)
+    // Capacity is freed immediately so a fresh ticket queues cleanly without failing 'full'.
+    const fresh = a2a.promptTemplates.evidenceReady({ sessionId: 's-idle', ...REF, ticketId: 'T-new-1' }) as { ok: true; state: string; created: boolean }
+    assert.deepEqual([fresh.ok, fresh.state, fresh.created], [true, 'queued', true])
+  } finally { await h.dispose() }
+})

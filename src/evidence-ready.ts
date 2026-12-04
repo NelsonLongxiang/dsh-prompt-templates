@@ -87,7 +87,14 @@ export function evidenceId(sessionId: string, ticketId: string, version: string)
 /** The durable store over the plugin's own SQLite file. */
 export class EvidenceReadyStore {
   readonly #db: DatabaseSync
+  readonly #preparedHere = new Set<string>()
   constructor(db: DatabaseSync) { this.#db = db }
+
+  /** Record that `id` was handed to an `agent/pre-step` in this live process. */
+  markPreparedInProcess(id: string): void { this.#preparedHere.add(id) }
+
+  /** Whether `id` was handed to an `agent/pre-step` in this live process (false across restarts). */
+  isPreparedInProcess(id: string): boolean { return this.#preparedHere.has(id) }
 
   get(id: string): EvidenceRow | undefined {
     return this.#db.prepare('SELECT * FROM evidence_ready WHERE id = ?').get(id) as EvidenceRow | undefined
@@ -111,6 +118,36 @@ export class EvidenceReadyStore {
   setState(id: string, state: EvidenceState, at: string, place?: { turn: number; step: number }): void {
     if (place === undefined) this.#db.prepare('UPDATE evidence_ready SET state = ?, updated_at = ? WHERE id = ?').run(state, at, id)
     else this.#db.prepare('UPDATE evidence_ready SET state = ?, updated_at = ?, turn = ?, step = ?, attempts = attempts + 1 WHERE id = ?').run(state, at, place.turn, place.step, id)
+  }
+
+  /**
+   * Reconcile rows that can already be settled without a live `agent/pre-step` (for idle readback and capacity checks):
+   * - Any `prepared` row not prepared in this process came from an earlier process before a restart and can never be
+   *   proven delivered here -> `unknown` (never resent, never counted against queue capacity).
+   * - Any `queued` row that waited longer than `waitMs` -> `expired` (never delivered, never counted against capacity).
+   * Never marks an idle `queued` row as delivered or seen, and never touches `prepared` rows created in this process.
+   */
+  reconcileIdle(sessionId: string, now: number, waitMs = EVIDENCE_WAIT_MS): { unknown: number; expired: number } {
+    const at = new Date(now).toISOString()
+    let unknown = 0
+    let expired = 0
+    this.#db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const row of this.inState(sessionId, 'prepared')) {
+        if (!this.#preparedHere.has(row.id)) {
+          this.setState(row.id, 'unknown', at)
+          unknown += 1
+        }
+      }
+      for (const row of this.inState(sessionId, 'queued')) {
+        if (now - Date.parse(row.queued_at) > waitMs) {
+          this.setState(row.id, 'expired', at)
+          expired += 1
+        }
+      }
+      this.#db.exec('COMMIT')
+    } catch (error) { try { this.#db.exec('ROLLBACK') } catch { /* none open */ } throw error }
+    return { unknown, expired }
   }
 
   /**
@@ -206,7 +243,6 @@ export function prepareEvidence(store: EvidenceReadyStore, sessionId: string, tu
 export function registerEvidenceReady(ctx: Context, store: () => EvidenceReadyStore, enabled: () => boolean, interventions?: () => InterventionLog): void {
   let faultReported = false
   const appended = new Map<string, Set<string>>()
-  const preparedHere = new Set<string>()
   ctx.on('session/event' as never, ((session: { header?: { id?: unknown }; id?: unknown }, event: InjectionEventProbe) => {
     try {
       const ids = evidenceIdsOf(event)
@@ -223,18 +259,19 @@ export function registerEvidenceReady(ctx: Context, store: () => EvidenceReadySt
     try {
       const sessionId = String(agent.session.header.id)
       const stepNo = typeof step === 'number' ? step : 1
+      const evidence = store()
       let durable = false
-      if (store().inState(sessionId, 'prepared').length > 0) {
+      if (evidence.inState(sessionId, 'prepared').length > 0) {
         try {
           const sessions = (ctx as unknown as { get(name: string): unknown }).get('sessions') as { flush?: (session: unknown) => Promise<boolean> } | undefined
           durable = typeof sessions?.flush === 'function' ? (await sessions.flush(agent.session)) === true : false
         } catch { durable = false }
       }
       const seen = appended.get(sessionId) ?? new Set<string>()
-      const verdictOf = (row: EvidenceRow): DeliveryVerdict => !preparedHere.has(row.id) ? 'unknown' : seen.has(row.id) ? (durable ? 'persisted' : 'unknown') : 'absent'
-      const rows = prepareEvidence(store(), sessionId, turn, stepNo, verdictOf, Date.now())
+      const verdictOf = (row: EvidenceRow): DeliveryVerdict => !evidence.isPreparedInProcess(row.id) ? 'unknown' : seen.has(row.id) ? (durable ? 'persisted' : 'unknown') : 'absent'
+      const rows = prepareEvidence(evidence, sessionId, turn, stepNo, verdictOf, Date.now())
       if (rows.length === 0) return decision
-      for (const row of rows) preparedHere.add(row.id)
+      for (const row of rows) evidence.markPreparedInProcess(row.id)
       const message = renderEvidenceMessage(turn, stepNo, rows)
       if (interventions !== undefined) {
         try {
