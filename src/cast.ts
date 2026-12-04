@@ -283,9 +283,11 @@ export function registerCast(ctx: Context, store: () => TemplateStore, enabled: 
       const ticketId = evidenceField(input?.ticketId, 200), version = evidenceField(input?.version, 200), ref = evidenceField(input?.ref, 500), action = evidenceField(input?.action, 300)
       if (ticketId === undefined || version === undefined || ref === undefined || action === undefined) return { ok: false, code: 'field', error: 'ticketId and version 1..200, ref 1..500, action 1..300 characters, each on one line' }
       const evidence = store().evidence
+      const now = Date.now()
+      evidence.reconcileIdle(sessionId, now)
       const existing = evidence.list(sessionId, ticketId).find(row => row.version === version)
       if (existing === undefined && evidence.waiting(sessionId) >= EVIDENCE_QUEUE_MAX) return { ok: false, code: 'full', error: 'too many references wait for this session' }
-      const { created, row } = evidence.offer({ sessionId, ticketId, version, ref, action, caller }, new Date().toISOString())
+      const { created, row } = evidence.offer({ sessionId, ticketId, version, ref, action, caller }, new Date(now).toISOString())
       return { ok: true, id: row.id, state: row.state, created }
     }
 
@@ -295,7 +297,9 @@ export function registerCast(ctx: Context, store: () => TemplateStore, enabled: 
       if (caller === undefined || !PLUGIN_CALLERS.includes(caller)) return { ok: false, code: 'caller', error: 'only a plugin this host recognizes may read evidence states' }
       const sessionId = String(input?.sessionId ?? '').trim()
       if (sessionId === '') return { ok: false, code: 'session', error: 'name the session' }
-      return { ok: true, items: store().evidence.list(sessionId, input?.ticketId === undefined ? undefined : String(input.ticketId)) }
+      const evidence = store().evidence
+      evidence.reconcileIdle(sessionId, Date.now())
+      return { ok: true, items: evidence.list(sessionId, input?.ticketId === undefined ? undefined : String(input.ticketId)) }
     }
   }
   const service = new Face(ctx) as unknown as PromptTemplatesService
