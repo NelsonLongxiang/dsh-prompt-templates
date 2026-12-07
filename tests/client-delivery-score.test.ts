@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { deliveryExperience, latestCompletedTurn, type ExperienceEntry } from '../src/client/delivery-experience.ts'
+import { deliveryExperience, latestCompletedTurn, needsDeliveryRating, type ExperienceEntry } from '../src/client/delivery-experience.ts'
 const item = (score?: 1 | 2 | 3 | 4 | 5, i = 0, rework = 0, source: string | undefined = 'browser-owner'): ExperienceEntry => ({ deliverableId: String(i).padStart(3, '0'), at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), rework, ...(score === undefined ? {} : { ownerScore: score }), ...(source === undefined ? {} : { scoredBy: source }) })
 
 test('red replay clips at 100 before a later deduction: seven fives then one is 75', () => {
@@ -35,4 +35,14 @@ test('the target-neutral chat timeline selects one last closed turn, ignoring op
   assert.equal(latestCompletedTurn(timeline as any), 2)
   assert.equal(latestCompletedTurn(undefined), null)
   assert.equal(latestCompletedTurn({ turnOrder: [], turns: new Map() }), null)
+})
+test('needsDeliveryRating includes unrated rows and reworked rows whose scoredAt predates window.end', () => {
+  const window = { start: '2026-01-01T00:00:00Z', end: '2026-01-02T00:00:00Z' }
+  assert.equal(needsDeliveryRating({ window }), true)
+  assert.equal(needsDeliveryRating({ window, ownerScore: 4, scoredAt: '2026-01-02T00:00:00Z' }), false)
+  assert.equal(needsDeliveryRating({ window, ownerScore: 4, scoredAt: '2026-01-03T00:00:00Z' }), false)
+  assert.equal(needsDeliveryRating({ window, ownerScore: 4, scoredAt: '2026-01-01T23:59:59Z' }), true)
+  assert.equal(needsDeliveryRating({ window, ownerScore: 4, scoredAt: '2026-01-02T07:59:59+08:00' }), true)
+  assert.equal(needsDeliveryRating({ window, ownerScore: 4, scoredAt: '2026-01-02T08:00:00+08:00' }), false)
+  assert.equal(needsDeliveryRating({ window, ownerScore: 4 }), false)
 })

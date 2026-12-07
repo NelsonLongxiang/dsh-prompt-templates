@@ -5,10 +5,11 @@ import type {} from './slots.ts'
 import type { DeliveryFace } from './delivery-client.ts'
 import type { DeliveryAttempt } from './delivery-action.ts'
 import { deliveryScoreVersion, sameDeliveryScore } from './delivery-action.ts'
-import { isOwnerScore, latestCompletedTurn, type DeliveryRating, type DeliveryRecord, type DeliveryResult } from './delivery-experience.ts'
+import { isOwnerScore, latestCompletedTurn, needsDeliveryRating, type DeliveryRating, type DeliveryRecord, type DeliveryResult } from './delivery-experience.ts'
 import { useDeliveries } from './use-deliveries.ts'
 import { DeliverableCard } from './DeliverableCard.tsx'
 import { ScoreOrb } from './ScoreOrb.tsx'
+import cardCss from './DeliverableCard.module.css'
 import css from './RsiBadge.module.css'
 
 type Locale = PropsLocale<'promptTemplates'>
@@ -24,16 +25,18 @@ export function DeliveryRedBadge({ sessionId, delivery, t, orb = false }: Locale
 }
 
 type Mode = 'idle' | 'editing' | 'pending' | 'failed' | 'saved' | 'view'
-function ScoreCard({ row, teamId, delivery, reload, t }: Locale & DeliveryInjected & { row: DeliveryRecord; teamId: string; reload: () => void }) {
-  const [mode, setMode] = useState<Mode>(row.ownerScore === undefined ? 'idle' : 'view')
+function ScoreCard({ row, teamId, delivery, reload, onRated, t }: Locale & DeliveryInjected & { row: DeliveryRecord; teamId: string; reload: () => void; onRated?: () => void }) {
+  const needsRating = needsDeliveryRating(row)
+  const [mode, setMode] = useState<Mode>(needsRating ? (row.ownerScore === undefined ? 'idle' : 'editing') : 'view')
   const [reason, setReason] = useState(row.ownerReason ?? '')
   const [feedback, setFeedback] = useState(row.feedback ?? '')
   const [error, setError] = useState<Exclude<DeliveryResult, { ok: true }> | null>(null)
   const [receipt, setReceipt] = useState<{ base: DeliveryRecord; row: DeliveryRecord } | null>(null)
   const [attempt, setAttempt] = useState<DeliveryAttempt | null>(null)
-  const alive = useRef(true), attached = useRef<Promise<DeliveryResult> | null>(null), baseline = useRef(row)
+  const alive = useRef(true), attached = useRef<Promise<DeliveryResult> | null>(null), baseline = useRef(row), onRatedRef = useRef(onRated)
+  onRatedRef.current = onRated
   const shown = receipt?.base === row ? receipt.row : row
-  const effective = mode === 'idle' && row.ownerScore !== undefined ? 'view'
+  const effective = mode === 'idle' && !needsRating ? 'view'
     : mode === 'failed' && error?.code === 'unconfirmed' && attempt && sameDeliveryScore(row, attempt.request) ? 'saved' : mode
   const accept = (handle: DeliveryAttempt | null): void => {
     if (!handle || attached.current === handle.job) return
@@ -41,7 +44,7 @@ function ScoreCard({ row, teamId, delivery, reload, t }: Locale & DeliveryInject
     setAttempt(handle); setReason(handle.request.reason ?? ''); setFeedback(handle.request.feedback ?? ''); setMode('pending'); setError(null)
     void handle.job.then(result => {
       if (!alive.current) return
-      if (result.ok) { setReceipt({ base: row, row: result.row }); setMode('saved'); setError(null) }
+      if (result.ok) { setReceipt({ base: row, row: result.row }); setMode('saved'); setError(null); onRatedRef.current?.() }
       else { setError(result); setMode(result.code === 'changed' ? 'view' : 'failed'); if (result.latest) setReceipt({ base: row, row: result.latest }) }
     })
   }
@@ -86,13 +89,24 @@ function ScoreCard({ row, teamId, delivery, reload, t }: Locale & DeliveryInject
 }
 function SessionDeliveries({ sessionId, delivery, t }: Locale & DeliveryInjected & { sessionId: string }) {
   const { value, reload } = useDeliveries(sessionId, delivery)
-  if (!value) return null
-  const rows = value.rows.filter(row => row.memberSession === sessionId).sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
-  if (rows.length === 0 && value.conflicts === 0) return null
+  const [expanded, setExpanded] = useState(false)
+  const [ratedWindows, setRatedWindows] = useState<Readonly<Record<string, string>>>({})
+  const rows = value
+    ? value.rows.filter(row => row.memberSession === sessionId && needsDeliveryRating(row) && ratedWindows[row.deliverableId] !== row.window.end).sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+    : []
+  const loaded = value !== null
+  useEffect(() => {
+    if (loaded && rows.length === 0) setExpanded(false)
+  }, [loaded, rows.length])
+  if (!value || rows.length === 0) return null
+  const summary = t('delivery.pendingSummary').replace('{count}', String(rows.length))
   return <section aria-label={t('delivery.title')}>
-    {rows.length > 0 && <header>{t('delivery.title')}</header>}
-    {rows.map(row => <ScoreCard key={JSON.stringify([value.teamId, row.deliverableId])} row={row} teamId={value.teamId} delivery={delivery} reload={reload} t={t} />)}
-    {value.conflicts > 0 && <p>{t('delivery.conflicts')}</p>}
+    <button type="button" className={cardCss.summary} aria-expanded={expanded} onClick={() => setExpanded(open => !open)}>{summary}</button>
+    {expanded && <>
+      {rows.map(row => <ScoreCard key={JSON.stringify([value.teamId, row.deliverableId])} row={row} teamId={value.teamId} delivery={delivery} reload={reload}
+        onRated={() => setRatedWindows(prev => ({ ...prev, [row.deliverableId]: row.window.end }))} t={t} />)}
+      {value.conflicts > 0 && <p>{t('delivery.conflicts')}</p>}
+    </>}
   </section>
 }
 export function DeliveryTail(props: PropsRuntime<'conversation.chat.turnTail'> & Locale & DeliveryInjected) {
