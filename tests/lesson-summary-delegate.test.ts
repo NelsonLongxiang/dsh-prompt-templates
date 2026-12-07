@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { rmSync } from 'node:fs'
+import http from 'node:http'
 import { join } from 'node:path'
 import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
@@ -430,4 +431,131 @@ test('#95 GET /lessons/summary with delegate header fails closed (503) when a2aO
   assert.equal(res.status, 503)
   assert.equal(res.body.error.code, 'owner-delegate-unavailable')
   assert.equal(res.body.counts, undefined)
+})
+
+test('#95 / a2a-net#951 S6: real HTTP wire contract forwards caller/on-behalf-of headers, honors 400 on-behalf-of and 503 unavailable, sets no-store, and refuses empty delegate header without browser fallback', async t => {
+  const seen: Array<{
+    method?: string
+    url?: string
+    delegate?: string | string[]
+    caller?: string | string[]
+    onBehalfOf?: string | string[]
+    action: string
+    sessionId: string
+  }> = []
+  let storeUnavailable = false
+
+  const verifier: OwnerDelegateVerifier = {
+    verify(req, context): OwnerDelegateProof {
+      seen.push({
+        method: req.method,
+        url: req.url,
+        delegate: req.headers[OWNER_DELEGATE_HEADER],
+        caller: req.headers['x-dsh-owner-caller'],
+        onBehalfOf: req.headers['x-dsh-on-behalf-of'],
+        action: context.action,
+        sessionId: context.sessionId,
+      })
+      if (storeUnavailable) {
+        return { ok: false, status: 503, code: 'owner-delegate-unavailable', error: '属主代理凭证库读不出来，未执行操作。' }
+      }
+      const token = typeof req.headers[OWNER_DELEGATE_HEADER] === 'string' ? req.headers[OWNER_DELEGATE_HEADER] : ''
+      if (token !== 'dshod_s6_valid') {
+        return { ok: false, status: 403, code: 'owner-delegate', error: '属主代理凭证无效，未执行操作。' }
+      }
+      const obo = req.headers['x-dsh-on-behalf-of']
+      if (obo !== undefined) {
+        try {
+          const parsed = JSON.parse(String(obo)) as { id?: unknown; name?: unknown }
+          if (typeof parsed?.id !== 'string' || typeof parsed?.name !== 'string') throw new Error('bad')
+        } catch {
+          return { ok: false, status: 400, code: 'on-behalf-of', error: '代办人请求头必须包含有效的 id 和 name。' }
+        }
+      }
+      return { ok: true, delegate: { id: 'del-s6', name: 'coach' } }
+    },
+  }
+
+  const browserConnection = {
+    browserPeer: { id: 'browser-owner-1' },
+    admit() { return { peer: { id: 'browser-owner-1' } } },
+  }
+  const { store, handler } = await mountHost(t, { connection: browserConnection, ownerDelegate: verifier })
+  const trickySeat = 'seat/alpha&beta'
+  const state = newLessonState()
+  writeLesson(store, state, trickySeat, 'PRIVATE_LESSON_TEXT_NEVER_ON_WIRE', '找', undefined, undefined, 'right')
+  writeLesson(store, state, trickySeat, 'PRIVATE_LESSON_TEXT_2', '记', undefined, undefined, 'wrong')
+
+  const server = http.createServer((req, res) => {
+    handler(req as unknown as Parameters<typeof handler>[0], res as unknown as Parameters<typeof handler>[1])
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const summaryPath = `/plugins/dsh-prompt-templates/lessons/summary?session_id=${encodeURIComponent(trickySeat)}&limit=5`
+
+  // 1. Real HTTP GET with user-serve headers + encoded session_id + valid X-DSH-On-Behalf-Of -> 200, no-store, no body text
+  const oboHeader = JSON.stringify({ id: 'owner-1', name: 'boss' })
+  const okResp = await fetch(`${baseUrl}${summaryPath}`, {
+    headers: {
+      'X-DSH-Owner-Delegate': 'dshod_s6_valid',
+      'X-DSH-Owner-Caller': 'user-serve:inst-1',
+      'X-DSH-On-Behalf-Of': oboHeader,
+    },
+  })
+  const okText = await okResp.text()
+  const okBody = JSON.parse(okText)
+  assert.equal(okResp.status, 200)
+  assert.equal(okResp.headers.get('cache-control'), 'no-store')
+  assert.equal(okBody.session_id, trickySeat)
+  assert.deepEqual(okBody.counts, { total: 2, right: 1, wrong: 1, untagged: 0 })
+  assert.equal(okBody.recent.length, 2)
+  assert.equal(okText.includes('PRIVATE_LESSON_TEXT'), false)
+  assert.deepEqual(seen.at(-1), {
+    method: 'GET',
+    url: summaryPath,
+    delegate: 'dshod_s6_valid',
+    caller: 'user-serve:inst-1',
+    onBehalfOf: oboHeader,
+    action: 'lesson.read',
+    sessionId: trickySeat,
+  })
+
+  // 2. Malformed X-DSH-On-Behalf-Of -> 400 on-behalf-of (matches a2a-net#951 S6 verifier)
+  const badObo = await fetch(`${baseUrl}${summaryPath}`, {
+    headers: {
+      'X-DSH-Owner-Delegate': 'dshod_s6_valid',
+      'X-DSH-Owner-Caller': 'user-serve:inst-1',
+      'X-DSH-On-Behalf-Of': 'not-json',
+    },
+  })
+  const badOboBody = await badObo.json() as { error?: { code?: string }; counts?: unknown }
+  assert.equal(badObo.status, 400)
+  assert.equal(badObo.headers.get('cache-control'), 'no-store')
+  assert.equal(badOboBody.error?.code, 'on-behalf-of')
+  assert.equal(badOboBody.counts, undefined)
+
+  // 3. Unreadable delegate store / audit failure -> 503 owner-delegate-unavailable
+  storeUnavailable = true
+  const down = await fetch(`${baseUrl}${summaryPath}`, {
+    headers: { 'X-DSH-Owner-Delegate': 'dshod_s6_valid' },
+  })
+  storeUnavailable = false
+  const downBody = await down.json() as { error?: { code?: string }; counts?: unknown }
+  assert.equal(down.status, 503)
+  assert.equal(downBody.error?.code, 'owner-delegate-unavailable')
+  assert.equal(downBody.counts, undefined)
+
+  // 4. Empty X-DSH-Owner-Delegate header with valid browser cookies must stay in delegate branch (403), never fall back to browser auth
+  const emptyDel = await fetch(`${baseUrl}${summaryPath}`, {
+    headers: {
+      'X-DSH-Owner-Delegate': '',
+      'sec-fetch-site': 'same-origin',
+      cookie: 'owner=1',
+    },
+  })
+  const emptyDelBody = await emptyDel.json() as { error?: { code?: string }; counts?: unknown }
+  assert.equal(emptyDel.status, 403)
+  assert.equal(emptyDelBody.error?.code, 'owner-delegate')
+  assert.equal(emptyDelBody.counts, undefined)
 })
