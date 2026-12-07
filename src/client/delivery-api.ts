@@ -69,6 +69,16 @@ export async function deliveryTeam(sessionId: string): Promise<string | null> {
   return matches.length === 1 ? matches[0]! : null
 }
 
+/** #140: team delivery experience scores only the latest 20 deliveries by timestamp (weights unchanged). */
+export const DELIVERY_EXPERIENCE_WINDOW = 20
+
+function recentDeliveries(rows: readonly DeliveryRecord[], limit = DELIVERY_EXPERIENCE_WINDOW): DeliveryRecord[] {
+  if (rows.length <= limit) return [...rows]
+  return [...rows]
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || (a.deliverableId < b.deliverableId ? -1 : a.deliverableId > b.deliverableId ? 1 : 0))
+    .slice(-limit)
+}
+
 /** A valid empty ledger is 50; a missing route, failed body or unknown team is null. */
 export async function loadTeamDeliveries(teamId: string): Promise<DeliverySnapshot | null> {
   try {
@@ -82,7 +92,7 @@ export async function loadTeamDeliveries(teamId: string): Promise<DeliverySnapsh
     }
     for (const conflict of body.conflicts) if (!object(conflict) || !string(conflict.deliverableId) || conflict.code !== 'declaration-conflict') return null
     if (body.conflicts.some(conflict => object(conflict) && ids.has(String(conflict.deliverableId)))) return null
-    return { teamId, rows, conflicts: body.conflicts.length, total: deliveryExperience(rows) }
+    return { teamId, rows, conflicts: body.conflicts.length, total: deliveryExperience(recentDeliveries(rows)) }
   } catch { return null }
 }
 
