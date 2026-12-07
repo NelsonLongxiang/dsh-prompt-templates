@@ -93,7 +93,6 @@ async function mountHost(t: test.TestContext, opts: {
   ownerDelegate?: unknown
 } = {}) {
   const dir = createTestDirectory('lesson-summary-delegate-')
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const dbPath = join(dir, 'templates.db')
   const ctx = new Context()
   let registered: RegisteredRoute | undefined
@@ -113,7 +112,15 @@ async function mountHost(t: test.TestContext, opts: {
   host.apply(ctx, { dbPath })
   assert.ok(registered !== undefined, 'plugin should register its prefix route')
   const store = new TemplateStore(dbPath)
+  // Two handles are open on this database: the one above, and the one `host.apply` opened for the plugin (it closes
+  // its own through a ctx.effect on dispose, which a bare `new Context()` never triggers). Both have to be gone
+  // before the directory can be removed.
   t.after(() => store.close())
+  t.after(() => ctx.fiber.dispose())
+  // Windows: `t.after` runs in registration order, so the cleanup is registered AFTER both closes. Registered the
+  // other way round, rmSync deletes a directory SQLite still holds and Windows refuses with EPERM (Linux allows
+  // unlinking an open file, which is why only Windows went red).
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
   return { ctx, dbPath, store, handler: registered.handler }
 }
 
@@ -121,9 +128,10 @@ const RECENT_KEYS = ['id', 'index', 'key', 'outcome', 'type', 'updated_at', 'ver
 
 test('#95 lessonSummaryOf counts right/wrong/untagged against current content digest, isolates seats, and leaks no text/logs/evidence', t => {
   const dir = createTestDirectory('lesson-summary-unit-')
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const store = new TemplateStore(join(dir, 'templates.db'))
   t.after(() => store.close())
+  // Windows: cleanup is registered after store.close() on purpose — `t.after` runs in registration order.
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
 
   const secretBodyA = 'SECRET_LESSON_BODY_ALPHA_NEVER_EXPOSED'
   const secretEvidenceA = 'SECRET_EVIDENCE_REF_PR_999'
@@ -193,9 +201,10 @@ test('#95 lessonSummaryOf counts right/wrong/untagged against current content di
 
 test('#95 lessonSummaryOf enforces default recent cap (10), explicit limit, and hard max cap (20)', t => {
   const dir = createTestDirectory('lesson-summary-cap-')
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const store = new TemplateStore(join(dir, 'templates.db'))
   t.after(() => store.close())
+  // Windows: cleanup is registered after store.close() on purpose — `t.after` runs in registration order.
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
 
   const state = newLessonState()
   // Create 25 lessons on one seat (7 built-in + 18 approved custom types)
