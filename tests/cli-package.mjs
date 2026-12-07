@@ -8,6 +8,11 @@ import { spawnSync } from 'node:child_process'
 
 const expectedVersion = JSON.parse(readFileSync(resolve('package.json'), 'utf8')).version
 
+// pnpm runs scripts with npm_config_allow_scripts set for its own install policy. npm 11 reads that variable as
+// --allow-scripts and refuses it in a project-scoped command (EALLOWSCRIPTS), so `pnpm test:package` failed while
+// `node tests/cli-package.mjs` passed. The npm children below get the environment without it (either spelling).
+const npmEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'npm_config_allow_scripts'))
+
 // `npm pack --json` still runs `prepare` on npm 10, and that script's stdout
 // (the pnpm build banner) is concatenated in front of the JSON array. Parse
 // the manifest object instead of assuming stdout is JSON alone.
@@ -78,7 +83,7 @@ process.stdout.write('portable clipboard fixture smoke: en/zh PASS (parse only, 
 
 const scratch = createTestDirectory('pt-cli-package-')
 try {
-  const packed = spawnSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', scratch], { encoding: 'utf8', shell: process.platform === 'win32' })
+  const packed = spawnSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', scratch], { encoding: 'utf8', env: npmEnv, shell: process.platform === 'win32' })
   assert.equal(packed.status, 0, packed.stderr)
   const manifest = parsePackManifest(packed.stdout)
   const packedPaths = new Set(manifest[0].files.map(file => file.path))
@@ -111,7 +116,7 @@ try {
   process.stdout.write('packaged documentation links: PASS\n')
   const tarball = resolve(scratch, manifest[0].filename)
   const prefix = join(scratch, 'install')
-  const installed = spawnSync('npm', ['install', tarball, '--ignore-scripts', '--no-package-lock', '--omit=optional', '--prefix', prefix], { encoding: 'utf8', shell: process.platform === 'win32' })
+  const installed = spawnSync('npm', ['install', tarball, '--ignore-scripts', '--no-package-lock', '--omit=optional', '--prefix', prefix], { encoding: 'utf8', env: npmEnv, shell: process.platform === 'win32' })
   assert.equal(installed.status, 0, installed.stderr)
   const installedRoot = join(prefix, 'node_modules', '@nelsonlongxiang', 'dsh-prompt-templates')
   for (const file of seen) {
