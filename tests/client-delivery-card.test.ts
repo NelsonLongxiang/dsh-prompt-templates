@@ -16,25 +16,30 @@ const timeline = { turnOrder: [1, 2, 3], turns: new Map([[1, { status: 'closed' 
 const useConversation = (select: any) => select({ views: { get: () => ({ timeline }) } })
 const tailProps = (delivery: any) => ({ sessionId: 's', turn: { turn: 2, status: 'closed' }, seq: 90, t, delivery, useConversation })
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status })
-const cardOf = (view: any) => elements(view).find(e => e.props.row?.deliverableId === 'd')
+const cardOf = (view: any, id = 'd') => elements(view).find(e => e.props.row?.deliverableId === id)
 const presentation = (view: any) => { const element = elements(view).find(e => e.type === DeliverableCard); return element.type(element.props) }
 const buttons = (view: any) => elements(view).filter(e => e.type === 'button')
-const reads = (path: string, rows: DeliveryRecord[], status = 200): Response => {
+const toggleButton = (view: any) => elements(view).find(e => e.type === 'button' && e.props['aria-expanded'] !== undefined)
+const reads = (path: string, rows: DeliveryRecord[], status = 200, conflicts: unknown[] = []): Response => {
   if (path.endsWith('/teams')) return json({ teams: [{ id: '', primary: true, canvas: 'canvas/team' }] })
   if (!path.includes('/deliverables')) return json({ canvas: 'canvas/team', router: 'r', members: [{ sessionId: 's', role: 'member' }] })
-  return json({ ok: status === 200, deliverables: rows, conflicts: [] }, status)
+  return json({ ok: status === 200, deliverables: rows, conflicts }, status)
 }
 
-test('one latest tail shows this member only; a rating refreshes the whole-team red score, locks, and explicit edit replaces it', async ctx => {
+test('pending deliveries collapse to one summary line, expand on click, collapse immediately on save, and disappear when zero remain', async ctx => {
   const bus = new RsiRefresh(), delivery = createDeliveryFace(bus), tailHooks = hooks(), cardHooks = hooks(), redHooks = hooks()
   ctx.after(() => { cardHooks.close(); tailHooks.close(); redHooks.close() })
-  let rows = [makeRow(), { ...makeRow('other', 'another-session'), ownerScore: 1 as const, scoredBy: 'browser-owner' }]
+  let rows: DeliveryRecord[] = [
+    makeRow('d', 's'),
+    { ...makeRow('done', 's'), ownerScore: 5 as const, scoredAt: '2026-01-03T00:00:00Z', scoredBy: 'browser-owner' },
+    { ...makeRow('other', 'another-session'), ownerScore: 1 as const, scoredAt: '2026-01-03T00:00:00Z', scoredBy: 'browser-owner' },
+  ]
   const posts: any[] = []; let getCount = 0, release!: () => void
   const hold = new Promise<void>(resolve => { release = resolve })
   ctx.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
     if (init?.method === 'POST') {
       const body = JSON.parse(String(init.body)); posts.push(body); await hold
-      rows = [{ ...rows[0]!, ownerScore: body.score, ownerReason: body.reason, feedback: body.feedback, scoredAt: '2026-01-03T00:00:00Z', scoredBy: 'browser-owner' }, rows[1]!]
+      rows = [{ ...rows[0]!, ownerScore: body.score, ownerReason: body.reason, feedback: body.feedback, scoredAt: '2026-01-03T00:00:00Z', scoredBy: 'browser-owner' }, rows[1]!, rows[2]!]
       return json({ ok: true, deliverable: rows[0] })
     }
     getCount++; return reads(String(url), rows)
@@ -43,10 +48,19 @@ test('one latest tail shows this member only; a rating refreshes the whole-team 
   child(red, redHooks); redHooks.commit()
   const tail = DeliveryTail(tailProps(delivery) as any) as any
   child(tail, tailHooks); tailHooks.commit(); await flush()
-  let section = child(tail, tailHooks), card = cardOf(section)
-  assert.equal(elements(section).filter(e => e.props.row).length, 1)
-  assert.equal(textOf(child(red, redHooks)), '25', 'the other member still contributes to the team score')
+  let section = child(tail, tailHooks)
+  const summary = toggleButton(section)
+  assert.ok(summary)
+  assert.equal(summary.props['aria-expanded'], false)
+  assert.equal(textOf(summary), '本会话交付 · 待评 1')
+  assert.equal(elements(section).filter(e => e.props.row).length, 0, 'collapsed state renders only the single summary line')
+  assert.equal(textOf(child(red, redHooks)), '33', 'red badge still replays full team (50 + 8 - 25 = 33)')
   assert.equal(getCount, 3, 'the two initial readers share the scheduled snapshot')
+  summary.props.onClick()
+  section = child(tail, tailHooks)
+  assert.equal(toggleButton(section).props['aria-expanded'], true)
+  assert.equal(elements(section).filter(e => e.props.row).length, 1, 'already-scored delivery stays out of chat')
+  const card = cardOf(section)
   let view = child(card, cardHooks); cardHooks.commit()
   let form = presentation(view)
   const fields = elements(form).filter(e => e.type === 'textarea')
@@ -59,18 +73,121 @@ test('one latest tail shows this member only; a rating refreshes the whole-team 
   assert.deepEqual(posts[0], { teamId: '', id: 'd', score: 4, reason: 'Synthetic reason', feedback: 'Synthetic feedback' })
   assert.ok(buttons(presentation(child(card, cardHooks))).every(e => e.props.disabled))
   release(); await flush(); await flush()
-  card = cardOf(child(tail, tailHooks)); form = presentation(child(card, cardHooks))
-  assert.ok(textOf(form).includes('已评 4/5')); assert.deepEqual(buttons(form).map(e => e.props.children), ['修改评分'])
-  assert.equal(textOf(child(red, redHooks)), '29')
+  assert.equal(child(tail, tailHooks), null, 'when zero pending deliveries remain the whole block does not render')
+  assert.equal(textOf(child(red, redHooks)), '37', 'red badge refreshes with the new score (50 + 4 + 8 - 25 = 37)')
   original[0].props.onClick(); await flush(); assert.equal(posts.length, 1, 'an old handler cannot submit the saved card again')
-  buttons(form)[0].props.onClick(); form = presentation(child(card, cardHooks))
-  assert.equal(buttons(form)[3].props['aria-pressed'], true)
-  buttons(form)[1].props.onClick(); await flush(); await flush()
-  card = cardOf(child(tail, tailHooks)); form = presentation(child(card, cardHooks))
-  assert.ok(textOf(form).includes('已评 2/5')); assert.equal(posts.length, 2)
-  assert.equal(textOf(child(red, redHooks)), '7', 'the current rating replaces the old rating instead of adding a second contribution')
   const before = getCount; bus.deliveryConfirmed('another-team'); bus.confirmed('s'); await flush(); assert.equal(getCount, before)
   tailHooks.close(); redHooks.close(); bus.deliveryConfirmed(''); await flush(); assert.equal(getCount, before)
+})
+
+test('rating one of multiple pending deliveries collapses immediately to the updated single-line count', async ctx => {
+  const bus = new RsiRefresh(), delivery = createDeliveryFace(bus), tailHooks = hooks(), cardHooks = hooks()
+  ctx.after(() => { cardHooks.close(); tailHooks.close() })
+  let rows: DeliveryRecord[] = [makeRow('d', 's'), makeRow('d2', 's')]
+  ctx.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body))
+      rows = rows.map(r => r.deliverableId === body.id ? { ...r, ownerScore: body.score, ownerReason: body.reason, feedback: body.feedback, scoredAt: '2026-01-03T00:00:00Z', scoredBy: 'browser-owner' } : r)
+      return json({ ok: true, deliverable: rows.find(r => r.deliverableId === body.id) })
+    }
+    return reads(String(url), rows)
+  })
+  const tail = DeliveryTail(tailProps(delivery) as any) as any
+  child(tail, tailHooks); tailHooks.commit(); await flush()
+  let section = child(tail, tailHooks)
+  assert.equal(textOf(toggleButton(section)), '本会话交付 · 待评 2')
+  assert.equal(elements(section).filter(e => e.props.row).length, 0)
+  toggleButton(section).props.onClick()
+  section = child(tail, tailHooks)
+  assert.equal(elements(section).filter(e => e.props.row).length, 2)
+  const card = cardOf(section, 'd')
+  const view = child(card, cardHooks); cardHooks.commit()
+  buttons(presentation(view))[4].props.onClick(); await flush(); await flush()
+  section = child(tail, tailHooks)
+  assert.equal(toggleButton(section).props['aria-expanded'], false, 'collapses immediately after saving a rating')
+  assert.equal(textOf(toggleButton(section)), '本会话交付 · 待评 1')
+  assert.equal(elements(section).filter(e => e.props.row).length, 0)
+})
+
+test('already-rated deliveries render nothing even with conflicts, while reworked deliveries (scoredAt < window.end) count as pending and can be re-rated', async ctx => {
+  const bus = new RsiRefresh(), delivery = createDeliveryFace(bus), tailHooks = hooks(), cardHooks = hooks(), redHooks = hooks()
+  ctx.after(() => { cardHooks.close(); tailHooks.close(); redHooks.close() })
+  let rows: DeliveryRecord[] = [
+    { ...makeRow('d', 's'), ownerScore: 4 as const, ownerReason: 'first pass', scoredAt: '2026-01-02T00:00:00Z', scoredBy: 'browser-owner' },
+  ]
+  const conflicts = [{ deliverableId: 'c1', code: 'declaration-conflict' }]
+  const posts: any[] = []
+  ctx.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)); posts.push(body)
+      rows = [{ ...rows[0]!, ownerScore: body.score, ownerReason: body.reason, feedback: body.feedback, scoredAt: '2026-01-05T00:00:00Z', scoredBy: 'browser-owner' }]
+      return json({ ok: true, deliverable: rows[0] })
+    }
+    return reads(String(url), rows, 200, conflicts)
+  })
+  const red = { type: DeliveryRedBadge, props: { sessionId: 's', delivery, t } }
+  child(red, redHooks); redHooks.commit()
+  const tail = DeliveryTail(tailProps(delivery) as any) as any
+  child(tail, tailHooks); tailHooks.commit(); await flush()
+  assert.equal(child(tail, tailHooks), null, 'zero pending renders nothing even when conflicts exist')
+  assert.equal(textOf(child(red, redHooks)), '54')
+  // Rework extends window.end past scoredAt -> row re-enters pending state.
+  rows = [{ ...rows[0]!, rework: 1, window: { start: '2026-01-01T00:00:00Z', end: '2026-01-04T00:00:00Z' } }]
+  bus.deliveryConfirmed(''); await flush(); await flush()
+  let section = child(tail, tailHooks)
+  assert.ok(section)
+  assert.equal(toggleButton(section).props['aria-expanded'], false)
+  assert.equal(textOf(toggleButton(section)), '本会话交付 · 待评 1')
+  toggleButton(section).props.onClick()
+  section = child(tail, tailHooks)
+  const card = cardOf(section, 'd')
+  const view = child(card, cardHooks); cardHooks.commit()
+  const form = presentation(view)
+  assert.ok(textOf(form).includes('已评 4/5'))
+  assert.equal(buttons(form).length, 5, 'reworked pending row opens directly editable')
+  assert.equal(buttons(form)[3].props['aria-pressed'], true)
+  buttons(form)[1].props.onClick(); await flush(); await flush()
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].score, 2)
+  assert.equal(posts[0].reason, 'first pass')
+  assert.equal(child(tail, tailHooks), null, 'after re-rating, reworked row disappears from chat')
+  assert.equal(textOf(child(red, redHooks)), '27', 'red replay: 50 - 5 (rework) - 18 (score 2) = 27')
+})
+
+test('a delivery rated earlier in the same apply instance can be re-rated after rework without reusing the cached save handle', async ctx => {
+  const bus = new RsiRefresh(), delivery = createDeliveryFace(bus), tailHooks = hooks(), firstCard = hooks(), secondCard = hooks()
+  ctx.after(() => { firstCard.close(); secondCard.close(); tailHooks.close() })
+  let rows: DeliveryRecord[] = [makeRow('d', 's')]
+  const posts: any[] = []
+  ctx.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)); posts.push(body)
+      const scoredAt = posts.length === 1 ? '2026-01-03T00:00:00Z' : '2026-01-06T00:00:00Z'
+      rows = [{ ...rows[0]!, ownerScore: body.score, ownerReason: body.reason, feedback: body.feedback, scoredAt, scoredBy: 'browser-owner' }]
+      return json({ ok: true, deliverable: rows[0] })
+    }
+    return reads(String(url), rows)
+  })
+  const tail = DeliveryTail(tailProps(delivery) as any) as any
+  child(tail, tailHooks); tailHooks.commit(); await flush()
+  toggleButton(child(tail, tailHooks)).props.onClick()
+  const c1 = cardOf(child(tail, tailHooks), 'd')
+  buttons(presentation(child(c1, firstCard)))[3].props.onClick()
+  firstCard.commit(); await flush(); await flush()
+  assert.equal(posts.length, 1)
+  assert.equal(child(tail, tailHooks), null)
+  // Rework extends window.end past first scoredAt.
+  rows = [{ ...rows[0]!, rework: 1, window: { start: '2026-01-01T00:00:00Z', end: '2026-01-05T00:00:00Z' } }]
+  bus.deliveryConfirmed(''); await flush(); await flush()
+  let section = child(tail, tailHooks)
+  assert.equal(textOf(toggleButton(section)), '本会话交付 · 待评 1')
+  toggleButton(section).props.onClick()
+  const c2 = cardOf(child(tail, tailHooks), 'd')
+  const v2 = child(c2, secondCard); secondCard.commit()
+  buttons(presentation(v2))[4].props.onClick(); await flush(); await flush()
+  assert.equal(posts.length, 2, 'reworked delivery sends a fresh POST instead of reusing the prior saved handle')
+  assert.equal(posts[1].score, 5)
+  assert.equal(child(tail, tailHooks), null)
 })
 
 test('401 and owner/delegate/auth gate failures explain the refusal without success or score notifications', async ctx => {
@@ -81,10 +198,12 @@ test('401 and owner/delegate/auth gate failures explain the refusal without succ
     ctx.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => init?.method === 'POST' ? json({ ok: false, code }, status) : reads(String(url), [makeRow()]))
     const tail = DeliveryTail(tailProps(delivery) as any) as any
     child(tail, tailHooks); tailHooks.commit(); await flush()
+    toggleButton(child(tail, tailHooks)).props.onClick()
     const card = cardOf(child(tail, tailHooks))
     let view = child(card, cardHooks); cardHooks.commit()
     buttons(presentation(view))[4].props.onClick(); await flush()
     view = child(card, cardHooks)
+    assert.equal(toggleButton(child(tail, tailHooks)).props['aria-expanded'], true, 'failed submission keeps card expanded for retry')
     assert.ok(textOf(view).includes(zh[key])); assert.equal(textOf(view).includes(zh['delivery.saved']), false)
     assert.equal(notices, 0); assert.ok(buttons(presentation(view)).every(e => e.props.disabled))
     stop(); tailHooks.close(); cardHooks.close()
@@ -101,14 +220,15 @@ test('a lost receipt retries the same intent by readback, without posting anothe
   })
   const tail = DeliveryTail(tailProps(delivery) as any) as any
   child(tail, tailHooks); tailHooks.commit(); await flush()
+  toggleButton(child(tail, tailHooks)).props.onClick()
   const card = cardOf(child(tail, tailHooks)); let view = child(card, cardHooks); cardHooks.commit()
   buttons(presentation(view))[4].props.onClick(); await flush()
   view = child(card, cardHooks)
   assert.ok(textOf(view).includes(zh['delivery.failed']))
   const retry = buttons(view).find(e => e.props.children === zh['delivery.retry']); assert.ok(retry)
   retry.props.onClick(); retry.props.onClick(); await flush(); await flush()
-  view = child(cardOf(child(tail, tailHooks)), cardHooks)
-  assert.equal(posts, 1); assert.ok(textOf(view).includes(zh['delivery.saved'])); assert.ok(textOf(presentation(view)).includes('已评 5/5'))
+  assert.equal(posts, 1)
+  assert.equal(child(tail, tailHooks), null, 'confirmed retry collapses and removes the rated delivery from chat')
 })
 
 test('older/open tails do not mount a list; failed reads render neither a red placeholder nor delivery cards', async ctx => {

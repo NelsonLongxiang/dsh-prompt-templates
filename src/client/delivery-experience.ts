@@ -52,6 +52,14 @@ export function isOwnerScore(source: string | undefined): boolean {
   return source === 'browser-owner' || (source !== undefined && /^delegate:[^\s]+$/.test(source))
 }
 
+/** Pending chat rating: unrated, or reworked after its latest rating (scoredAt earlier than window.end). */
+export function needsDeliveryRating(row: Pick<DeliveryRecord, 'ownerScore' | 'scoredAt' | 'window'>): boolean {
+  if (row.ownerScore === undefined) return true
+  if (row.scoredAt === undefined) return false
+  const scored = Date.parse(row.scoredAt), end = Date.parse(row.window.end)
+  return Number.isFinite(scored) && Number.isFinite(end) && scored < end
+}
+
 /** Current snapshot order: delivery at/id, rework rounds first, then the latest attributed score. */
 export function deliveryExperience(entries: readonly ExperienceEntry[]): number {
   const points: Record<DeliveryRating, number> = { 1: -25, 2: -18, 3: -6, 4: 4, 5: 8 }

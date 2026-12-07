@@ -1,3 +1,4 @@
+.summary { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border: 1px solid var(--dsw-alias-border-inverted); border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 12px; line-height: 1.4; cursor: pointer; }
 .card { padding: 10px 12px; margin-block: 6px; border: 1px solid var(--dsw-alias-border-inverted); border-radius: 8px; overflow-wrap: anywhere; }
 .field { display: flex; flex-direction: column; gap: 4px; margin-block: 6px; }
 .field textarea { font: inherit; color: inherit; background: transparent; border: 1px solid var(--dsw-alias-border-inverted); border-radius: 4px; min-block-size: 2.5em; padding: 4px; resize: vertical; }
