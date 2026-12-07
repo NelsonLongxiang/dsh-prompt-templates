@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { loadDeliverySnapshot, scoreDelivery, createDeliveryLoader } from '../src/client/delivery-api.ts'
+import { DELIVERY_EXPERIENCE_WINDOW, loadDeliverySnapshot, loadTeamDeliveries, scoreDelivery, createDeliveryLoader } from '../src/client/delivery-api.ts'
 import { DeliveryOperations, sendDeliveryScore } from '../src/client/delivery-action.ts'
 import { deliveryExperience, type DeliveryRecord, type DeliveryRequest, type DeliveryResult } from '../src/client/delivery-experience.ts'
 const base = '/__dsh_a2a/superagent'
@@ -141,4 +141,44 @@ test('operations survive tail remounts, freeze failed requests, lock saved cards
   const edit = ops.submit({ ...request, score: 2 }, scored(request), true)
   await Promise.resolve(); release({ ok: true, row: scored({ ...request, score: 2 }), duplicate: false }); await edit.job
   assert.equal(writes, 3); assert.equal(notices, 2)
+})
+
+const timedRow = (id: string, minuteOffset: number, score: 1 | 2 | 3 | 4 | 5): DeliveryRecord => {
+  const at = new Date(Date.UTC(2026, 0, 1, 0, minuteOffset, 0)).toISOString()
+  return { ...row, deliverableId: id, ticketIds: [id], at, ownerScore: score, scoredBy: 'browser-owner', scoredAt: at }
+}
+
+test('#140 delivery experience drops the earliest row when 21 deliveries exist (ordered by time, weights unchanged)', async t => {
+  assert.equal(DELIVERY_EXPERIENCE_WINDOW, 20)
+  // Earliest row (minute 0) has score 1 (-25); next 10 have score 4 (+4 each); latest 10 have score 3 (-6 each).
+  // All 21 would score 50 - 25 + 40 - 60 = 5; latest 20 scores 50 + 40 - 60 = 30.
+  const ordered: DeliveryRecord[] = [
+    timedRow('d00', 0, 1),
+    ...Array.from({ length: 10 }, (_, i) => timedRow(`d${String(i + 1).padStart(2, '0')}`, i + 1, 4)),
+    ...Array.from({ length: 10 }, (_, i) => timedRow(`d${String(i + 11).padStart(2, '0')}`, i + 11, 3)),
+  ]
+  assert.equal(deliveryExperience(ordered), 5)
+  assert.equal(deliveryExperience(ordered.slice(1)), 30)
+  // Return shuffled / reversed order from the API to ensure windowing sorts by timestamp rather than array position.
+  const shuffled = [...ordered.slice(11), ordered[0]!, ...ordered.slice(1, 11)]
+  t.mock.method(globalThis, 'fetch', async () => json(ledger(shuffled)))
+  const snap = await loadTeamDeliveries('')
+  assert.ok(snap !== null)
+  assert.equal(snap.rows.length, 21, 'snapshot retains full row list for UI cards')
+  assert.equal(snap.total, 30, 'earliest delivery drops out of the 20-item experience window')
+})
+
+test('#140 delivery experience with fewer than 20 deliveries matches full deliveryExperience identically', async t => {
+  const nineteen: DeliveryRecord[] = [
+    timedRow('e00', 0, 1),
+    ...Array.from({ length: 9 }, (_, i) => timedRow(`e${String(i + 1).padStart(2, '0')}`, i + 1, 4)),
+    ...Array.from({ length: 9 }, (_, i) => timedRow(`e${String(i + 10).padStart(2, '0')}`, i + 10, 3)),
+  ]
+  assert.equal(nineteen.length, 19)
+  const reversed = [...nineteen].reverse()
+  t.mock.method(globalThis, 'fetch', async () => json(ledger(reversed)))
+  const snap = await loadTeamDeliveries('')
+  assert.ok(snap !== null)
+  assert.equal(snap.rows.length, 19)
+  assert.equal(snap.total, deliveryExperience(nineteen))
 })
