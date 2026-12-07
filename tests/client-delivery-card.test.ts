@@ -80,9 +80,9 @@ test('pending deliveries collapse to one summary line, expand on click, collapse
   tailHooks.close(); redHooks.close(); bus.deliveryConfirmed(''); await flush(); assert.equal(getCount, before)
 })
 
-test('rating one of multiple pending deliveries collapses immediately to the updated single-line count', async ctx => {
-  const bus = new RsiRefresh(), delivery = createDeliveryFace(bus), tailHooks = hooks(), cardHooks = hooks()
-  ctx.after(() => { cardHooks.close(); tailHooks.close() })
+test('rating one of multiple pending deliveries removes only that card while keeping remaining cards expanded, and hides the block once all are rated', async ctx => {
+  const bus = new RsiRefresh(), delivery = createDeliveryFace(bus), tailHooks = hooks(), firstCard = hooks(), secondCard = hooks()
+  ctx.after(() => { firstCard.close(); secondCard.close(); tailHooks.close() })
   let rows: DeliveryRecord[] = [makeRow('d', 's'), makeRow('d2', 's')]
   ctx.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
     if (init?.method === 'POST') {
@@ -100,13 +100,18 @@ test('rating one of multiple pending deliveries collapses immediately to the upd
   toggleButton(section).props.onClick()
   section = child(tail, tailHooks)
   assert.equal(elements(section).filter(e => e.props.row).length, 2)
-  const card = cardOf(section, 'd')
-  const view = child(card, cardHooks); cardHooks.commit()
-  buttons(presentation(view))[4].props.onClick(); await flush(); await flush()
+  const c1 = cardOf(section, 'd')
+  const v1 = child(c1, firstCard); firstCard.commit()
+  buttons(presentation(v1))[4].props.onClick(); await flush(); await flush()
   section = child(tail, tailHooks)
-  assert.equal(toggleButton(section).props['aria-expanded'], false, 'collapses immediately after saving a rating')
+  assert.equal(toggleButton(section).props['aria-expanded'], true, 'remaining pending deliveries stay expanded after one is rated')
   assert.equal(textOf(toggleButton(section)), '本会话交付 · 待评 1')
-  assert.equal(elements(section).filter(e => e.props.row).length, 0)
+  assert.equal(cardOf(section, 'd'), undefined, 'rated delivery leaves the list immediately')
+  const c2 = cardOf(section, 'd2')
+  assert.ok(c2, 'remaining unrated delivery card stays rendered')
+  const v2 = child(c2, secondCard); secondCard.commit()
+  buttons(presentation(v2))[3].props.onClick(); await flush(); await flush()
+  assert.equal(child(tail, tailHooks), null, 'entire block disappears once all pending deliveries are rated')
 })
 
 test('already-rated deliveries render nothing even with conflicts, while reworked deliveries (scoredAt < window.end) count as pending and can be re-rated', async ctx => {
@@ -176,6 +181,7 @@ test('a delivery rated earlier in the same apply instance can be re-rated after 
   firstCard.commit(); await flush(); await flush()
   assert.equal(posts.length, 1)
   assert.equal(child(tail, tailHooks), null)
+  tailHooks.commit()
   // Rework extends window.end past first scoredAt.
   rows = [{ ...rows[0]!, rework: 1, window: { start: '2026-01-01T00:00:00Z', end: '2026-01-05T00:00:00Z' } }]
   bus.deliveryConfirmed(''); await flush(); await flush()

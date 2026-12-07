@@ -90,7 +90,10 @@ function ScoreCard({ row, teamId, delivery, reload, onRated, t }: Locale & Deliv
 function SessionDeliveries({ sessionId, delivery, t }: Locale & DeliveryInjected & { sessionId: string }) {
   const { value, reload } = useDeliveries(sessionId, delivery)
   const [expanded, setExpanded] = useState(false)
-  const rows = value ? value.rows.filter(row => row.memberSession === sessionId && needsDeliveryRating(row)).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)) : []
+  const [ratedWindows, setRatedWindows] = useState<Readonly<Record<string, string>>>({})
+  const rows = value
+    ? value.rows.filter(row => row.memberSession === sessionId && needsDeliveryRating(row) && ratedWindows[row.deliverableId] !== row.window.end).sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+    : []
   const loaded = value !== null
   useEffect(() => {
     if (loaded && rows.length === 0) setExpanded(false)
@@ -100,7 +103,8 @@ function SessionDeliveries({ sessionId, delivery, t }: Locale & DeliveryInjected
   return <section aria-label={t('delivery.title')}>
     <button type="button" className={cardCss.summary} aria-expanded={expanded} onClick={() => setExpanded(open => !open)}>{summary}</button>
     {expanded && <>
-      {rows.map(row => <ScoreCard key={JSON.stringify([value.teamId, row.deliverableId])} row={row} teamId={value.teamId} delivery={delivery} reload={reload} onRated={() => setExpanded(false)} t={t} />)}
+      {rows.map(row => <ScoreCard key={JSON.stringify([value.teamId, row.deliverableId])} row={row} teamId={value.teamId} delivery={delivery} reload={reload}
+        onRated={() => setRatedWindows(prev => ({ ...prev, [row.deliverableId]: row.window.end }))} t={t} />)}
       {value.conflicts > 0 && <p>{t('delivery.conflicts')}</p>}
     </>}
   </section>
