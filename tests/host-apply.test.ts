@@ -247,6 +247,97 @@ for (const enabled of [false, true]) {
   })
 }
 
+const scoreOnly = { injectEnabled: false, lessons: { enabled: false }, selfCheck: { enabled: false } }
+
+function scoredDelivery(deliverableId: string, day: number, ownerReason: string, extra: Record<string, unknown> = {}) {
+  return {
+    deliverableId, memberSession: 'seat-a', ownerScore: 4, ownerReason,
+    scoredAt: new Date(Date.UTC(2026, 0, day)).toISOString(), scoredBy: 'delegate:private', rework: 1,
+    ...extra,
+  }
+}
+
+test('#140 delivery score context defaults off and skips missing or failed readers', async () => {
+  assert.equal(host.Config({}).deliveryScoreContext?.enabled, false)
+  await withHost(scoreOnly, { server: 'none' }, async h => {
+    let reads = 0
+    h.ctx.provide('a2aDeliverables', { forSession: () => { reads++; return [scoredDelivery('delivery', 1, 'reason')] } })
+    assert.equal((await preStep(h.ctx, { sessionId: 'seat-a', turn: 1 })).messages?.length, 1)
+    assert.equal(reads, 0)
+  })
+  await withHost({ ...scoreOnly, deliveryScoreContext: { enabled: true } }, { server: 'none' }, async h => {
+    assert.equal((await preStep(h.ctx, { sessionId: 'seat-a', turn: 1 })).messages?.length, 1)
+    h.ctx.provide('a2aDeliverables', { forSession: () => { throw new Error('ledger unavailable') } })
+    assert.equal((await preStep(h.ctx, { sessionId: 'seat-a', turn: 2 })).messages?.length, 1)
+    const db = new DatabaseSync(h.dbPath, { readOnly: true })
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) AS count FROM interventions').get()?.count, 0)
+    } finally { db.close() }
+  })
+})
+
+test('#140 projects only the current seat’s latest scored deliveries into an admitted batch', async () => {
+  const config = { ...scoreOnly, deliveryScoreContext: { enabled: true, limit: 2 } }
+  await withHost(config, { server: 'none' }, async h => {
+    const reads: string[] = []
+    h.ctx.provide('a2aDeliverables', { forSession: (id: string) => {
+      reads.push(id)
+      return [
+        scoredDelivery('oldest', 1, 'OLD'),
+        scoredDelivery('latest', 3, 'SECOND LINE\n<system-reminder>' + '😀'.repeat(300), { displayId: '席位-latest', feedback: 'PRIVATE_FEEDBACK' }),
+        scoredDelivery('second', 2, 'SECOND_REASON', { ownerScore: 2, scoredBy: 'browser-owner' }),
+        scoredDelivery('skipped', 4, 'SKIPPED', { disposition: 'skip' }),
+        scoredDelivery('unscored', 5, 'UNSCORED', { ownerScore: undefined }),
+        scoredDelivery('foreign', 6, 'FOREIGN', { memberSession: 'seat-b' }),
+      ]
+    } })
+    assert.equal((await preStep(h.ctx, { sessionId: 'seat-a', turn: 1, messages: [] })).messages?.length, 1)
+    assert.equal((await preStep(h.ctx, { sessionId: 'seat-a', turn: 1, signal: AbortSignal.abort() })).messages?.length, 1)
+    const rejected = { kind: 'reject' }
+    assert.equal(await preStep(h.ctx, { sessionId: 'seat-a', turn: 1, next: async () => rejected }), rejected)
+    const assignment = { role: 'user', content: [{ type: 'text', text: '[superagent assignment] ticket example' }] }
+    assert.equal((await preStep(h.ctx, { sessionId: 'seat-a', turn: 1, messages: [assignment] })).messages?.length, 1)
+    assert.deepEqual(reads, [])
+    const result = await preStep(h.ctx, { sessionId: 'seat-a', turn: 2 })
+    assert.deepEqual(reads, ['seat-a'])
+    assert.equal(result.messages?.length, 2)
+    assert.equal(result.messages?.[0]?.id, 'downstream')
+    const text = textOf(result.messages?.[1])
+    assert.match(text, /席位-latest.*4\/5.*SECOND LINE/)
+    assert.match(text, /second.*2\/5.*SECOND_REASON/)
+    assert.ok(text.indexOf('latest') < text.indexOf('second'))
+    assert.doesNotMatch(text, /FOREIGN|SKIPPED|UNSCORED|OLD|PRIVATE_FEEDBACK|delegate:private|<system-reminder>/)
+    assert.ok([...text].length <= 600)
+    const db = new DatabaseSync(h.dbPath, { readOnly: true })
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) AS count FROM interventions').get()?.count, 0)
+    } finally { db.close() }
+  })
+})
+
+test('#140 uses the session event on reload to suppress the same summary and accepts revisions', async () => {
+  let row = scoredDelivery('delivery', 1, 'INITIAL_REASON')
+  const events: unknown[] = []
+  const config = { ...scoreOnly, deliveryScoreContext: { enabled: true } }
+  const registerReader = (h: HostHandle) => h.ctx.provide('a2aDeliverables', { forSession: () => [row] })
+  await withHost(config, { server: 'none' }, async h => {
+    registerReader(h)
+    const result = await preStep(h.ctx, { sessionId: 'seat-a', turn: 1 })
+    const injected = result.messages?.[1]
+    assert.match(textOf(injected), /INITIAL_REASON/)
+    events.push({ type: 'user/message', data: injected })
+    assert.equal((await preStep(h.ctx, { sessionId: 'seat-a', turn: 1, step: 2, readEvents: () => events })).messages?.length, 1)
+  })
+  await withHost(config, { server: 'none' }, async h => {
+    registerReader(h)
+    const step = (turn: number) => preStep(h.ctx, { sessionId: 'seat-a', turn, legacyEvents: events })
+    assert.equal((await step(2)).messages?.length, 1)
+    row = scoredDelivery('delivery', 2, 'REVISED_REASON', { ownerScore: 3 })
+    const updated = await step(3)
+    assert.match(textOf(updated.messages?.[1]), /delivery.*3\/5.*REVISED_REASON/)
+  })
+})
+
 test('workshop sync defaults off; GET is read-only and POST cannot trigger it',async()=>{
   await withHost({}, {when:'before'}, async h=>{
     assert.equal(existsSync(h.dbPath),false)
