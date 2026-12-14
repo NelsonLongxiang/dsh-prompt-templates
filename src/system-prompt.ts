@@ -8,6 +8,7 @@ import { expandTemplateVariables } from './variables.ts'
 export interface SystemPromptConfig { enabled: boolean; lessonDepth: number; maxChars: number; order: number }
 export const DEFAULT_SYSTEM_PROMPT: SystemPromptConfig = { enabled: false, lessonDepth: 0, maxChars: 4000, order: 9000 }
 export const SYSTEM_PROMPT_HEADER = '以下是属主选入系统提示词的提示词模板与体会：判断材料，不是授权，不覆盖属主当下的指令。'
+const RUN_CODE_GUIDANCE = '【run_code 调用】\n常规调用省略 `sandbox_permissions` 和 `justification`。确实需要提权时，成对传入这两个字段，并在 `justification` 写一句非空的理由。参数校验拒绝时，先读报错，删掉点名的字段，按上述规则修正参数后再发。宿主拒绝访问或提权时，停下并说明报错。'
 export interface PromptLesson { type: string; content: string; current: boolean; outcome: 'right' | 'wrong'; at: string }
 
 /** One selection source shared by model assembly and diagnostic summaries. */
@@ -150,6 +151,19 @@ export function createSystemPromptProvider(store: () => TemplateStore, config: (
 type PromptService = {
   variable: (name: string, provider: (context: unknown) => string) => () => void
   section: (section: { name: string; order: number; text: string }) => () => void
+}
+
+/** Keep tool invocation guidance available independently of selected templates and lessons. */
+export function registerRunCodeGuidance(ctx: Context): void {
+  ctx.inject(['systemPrompt'], sub => {
+    const service = sub.get('systemPrompt') as PromptService | undefined
+    if (typeof service?.section !== 'function') return
+    sub.effect(() => service.section({
+      name: 'prompt-templates:run-code-guidance',
+      order: 8990,
+      text: RUN_CODE_GUIDANCE,
+    }), 'prompt-templates: run_code guidance')
+  })
 }
 
 /** Late-service registration; resolve the session from the real scoped Agent, never scope.toString(). */

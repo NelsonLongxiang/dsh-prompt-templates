@@ -43,7 +43,7 @@ import s from '@deepseek-ai/schemastery'
 // type mount stays — an empty type import keeps it without pulling the
 // deleted helper).
 import type { } from '@deepseek-ai/dsh-settings'
-import { DEFAULT_SYSTEM_PROMPT, createSystemPromptProvider, registerSystemPrompt, type SystemPromptConfig } from './system-prompt.ts'
+import { DEFAULT_SYSTEM_PROMPT, createSystemPromptProvider, registerRunCodeGuidance, registerSystemPrompt, type SystemPromptConfig } from './system-prompt.ts'
 import { DEFAULT_EVENT_INJECT_CONFIG, registerEventInject } from './event-inject.ts'
 import { EventRuleError } from './event-store.ts'
 import type { EventPolicyUpdate } from './event-store.ts'
@@ -228,6 +228,7 @@ export function apply(ctx: Context, config: Config): void {
     const value = config.systemPrompt
     return { ...DEFAULT_SYSTEM_PROMPT, ...(value && 'get' in value ? value.get() : value) }
   }
+  registerRunCodeGuidance(ctx)
   const promptProvider = createSystemPromptProvider(client, systemConfig)
   const systemReady = registerSystemPrompt(ctx, client, systemConfig, promptProvider)
   const previewSystem = (sessionId: string): SystemPromptPreview => {
