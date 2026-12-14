@@ -60,6 +60,8 @@ Each template (global or session-scoped) carries its own **switch + interval N**
 
 Set `deliveryScoreContext.enabled: true` in the plugin configuration to append a brief of the current session’s recent scored deliveries to an admitted input batch. `deliveryScoreContext.limit` defaults to 3 and accepts 1–5. The 600-character budget can reduce the number shown. The plugin uses the host’s optional `a2aDeliverables.forSession` reader. It skips assignment cards and unchanged summaries already in the session log. Turning the switch off stops new score messages.
 
+The score summary contains scores by default. Set `deliveryScoreContext.includeSafeReasons: true` to include a reason only when the entire value exactly matches one of these phrases: `验收证据充分`, `缺少验证记录`, `交付内容不完整`, `交付符合要求`, `已如实报告未达标`. Other values produce a score-only entry.
+
 ## Atelier evolution checkpoint (since 0.15.0)
 
 A session-scoped `工坊·演化自评估` template is provisioned once by default and scheduled every 100 user turns. Existing same-name global/session templates and user edits, disabling and deletion are preserved. This is a reminder, not migration execution or authorization. Set `evolutionAssessmentEnabled: false` to opt out. See [the lifecycle, counting and rollback contract](docs/evolution-default.md).
