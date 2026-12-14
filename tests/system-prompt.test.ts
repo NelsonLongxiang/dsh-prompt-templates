@@ -188,6 +188,49 @@ test('preview explains budget removal and preserves strict majority after render
   for(const summary of v.lessons)assert.ok(summary.included_right===0?summary.included_wrong===0:summary.included_right>summary.included_wrong)
 })
 
+test('preview budget diagnostics are opt-in and report exact removals without changing the prompt', t => {
+  const store = memory(t)
+  lesson(store, '找', 2, 3)
+  lesson(store, '验', 1, 1)
+  const row = store.create({ name: 'synthetic', content: 'x'.repeat(460) })
+  store.update(row.id, { system_prompt: true, confirm_global: true })
+  assert.equal(DEFAULT_SYSTEM_PROMPT.previewBudgetDetails, false)
+  let cfg = { ...DEFAULT_SYSTEM_PROMPT, enabled: true, lessonDepth: 5, maxChars: 500 }
+  const p = createSystemPromptProvider(() => store, () => cfg)
+  const now = new Date(0), revision = store.revision()
+  const off = p.preview('a', now)
+  assert.equal(off.budget_applied, true)
+  assert.equal('budget_details' in off, false)
+
+  cfg = { ...cfg, previewBudgetDetails: true }
+  const { budget_details: details, ...view } = p.preview('a', now)
+  assert.deepEqual(view, off)
+  assert.equal(view.text, p('a', now))
+  assert.deepEqual(details?.lessons.map(item => item.type), ['找', '验'])
+  for (const item of details!.lessons) {
+    const summary = view.lessons.find(entry => entry.type === item.type)!
+    assert.equal(item.removed, summary.selected_right + summary.selected_wrong - summary.included_right - summary.included_wrong)
+    assert.ok(item.removed > 0)
+  }
+  assert.equal(store.revision(), revision)
+
+  const suggested = details?.suggested_max_chars
+  assert.ok(suggested !== undefined && suggested > 500 && suggested <= 20000)
+  cfg = { ...cfg, maxChars: suggested - 1 }
+  assert.equal(p.preview('a', now).budget_applied, true)
+  cfg = { ...cfg, maxChars: suggested }
+  const fit = p.preview('a', now)
+  assert.equal(fit.budget_applied, false)
+  assert.equal(fit.chars, suggested)
+  assert.equal('budget_details' in fit, false)
+
+  cfg = { ...cfg, enabled: false, maxChars: 500 }
+  assert.equal('budget_details' in p.preview('a', now), false)
+  cfg = { ...cfg, enabled: true }
+  store.update(row.id, { content: 'x'.repeat(20001), confirm_global: true })
+  assert.equal(p.preview('a', now).budget_details?.suggested_max_chars, undefined)
+})
+
 test('preview reports read failures without empty-success claims or leaking exception text',t=>{
   const store=memory(t),p=createSystemPromptProvider(()=>{throw Error('secret diagnostic path')},()=>({...DEFAULT_SYSTEM_PROMPT,enabled:true}))
   const result=p.preview('a',new Date(0))

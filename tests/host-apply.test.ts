@@ -200,6 +200,26 @@ test('system preview GET never initializes a database and validates session/meth
   })
 })
 
+test('system preview exposes opt-in budget fields only when the host can assemble the prompt', async () => {
+  const path = '/plugins/dsh-prompt-templates/system-preview?session_id=a'
+  await withHost({ systemPrompt: { enabled: true, maxChars: 500, previewBudgetDetails: true } }, { when: 'before' }, async h => {
+    const handler = h.handler()
+    const created = await request(handler, 'POST', TEMPLATES, { name: 'synthetic', content: 'x'.repeat(600), scope: 'session', session_id: 'a' })
+    assert.ok(created.body.template?.id)
+    assert.equal((await request(handler, 'PATCH', TEMPLATES + '/' + created.body.template.id, { system_prompt: true })).status, 200)
+    const unavailable = (await request(handler, 'GET', path)).body.preview
+    assert.equal(unavailable.status, 'unavailable')
+    assert.equal('budget_details' in unavailable, false)
+
+    h.ctx.provide('systemPrompt', { variable: () => () => {}, section: () => () => {} })
+    const result = await request(handler, 'GET', path)
+    assert.equal(result.status, 200)
+    assert.equal(result.body.preview.budget_applied, true)
+    assert.deepEqual(result.body.preview.budget_details.lessons, [])
+    assert.ok(result.body.preview.budget_details.suggested_max_chars > 600)
+  })
+})
+
 test('system preview reads only own contribution without changing templates or configuration', async () => {
   await withHost({systemPrompt:{enabled:true}}, {when:'before'}, async handle => {
     handle.ctx.provide('systemPrompt',{variable:()=>()=>{},section:()=>()=>{}})

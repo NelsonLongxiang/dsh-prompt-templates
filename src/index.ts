@@ -43,7 +43,7 @@ import s from '@deepseek-ai/schemastery'
 // type mount stays — an empty type import keeps it without pulling the
 // deleted helper).
 import type { } from '@deepseek-ai/dsh-settings'
-import { DEFAULT_SYSTEM_PROMPT, createSystemPromptProvider, registerRunCodeGuidance, registerSystemPrompt, type SystemPromptConfig } from './system-prompt.ts'
+import { DEFAULT_SYSTEM_PROMPT, SYSTEM_PROMPT_MAX_CHARS, createSystemPromptProvider, registerRunCodeGuidance, registerSystemPrompt, type SystemPromptConfig } from './system-prompt.ts'
 import { DEFAULT_EVENT_INJECT_CONFIG, registerEventInject } from './event-inject.ts'
 import { EventRuleError } from './event-store.ts'
 import type { EventPolicyUpdate } from './event-store.ts'
@@ -112,7 +112,8 @@ export const Config: s<Config> = s.object({
   systemPrompt: s.object({
     enabled: s.boolean().default(false),
     lessonDepth: s.natural().min(0).max(20).default(0),
-    maxChars: s.natural().min(500).max(20000).default(4000),
+    maxChars: s.natural().min(500).max(SYSTEM_PROMPT_MAX_CHARS).default(4000),
+    previewBudgetDetails: s.boolean().default(false),
     order: s.natural().min(200).max(10199).default(9000),
   }).default({}).volatile(),
   workshopSync: s.object({
@@ -245,7 +246,8 @@ export function apply(ctx: Context, config: Config): void {
     const view = promptProvider.preview(sessionId)
     const service = ctx.get('systemPrompt') as { variable?: unknown; section?: unknown } | undefined
     if (cfg.enabled && (typeof service?.variable !== 'function' || typeof service?.section !== 'function')) {
-      return { ...view, status: 'unavailable', text: '', chars: 0, budget_applied: false, error_code: 'service-unavailable', lessons: view.lessons.map(summary => ({ ...summary, included_right: 0, included_wrong: 0 })) }
+      const { budget_details: _budgetDetails, ...availableFields } = view
+      return { ...availableFields, status: 'unavailable', text: '', chars: 0, budget_applied: false, error_code: 'service-unavailable', lessons: view.lessons.map(summary => ({ ...summary, included_right: 0, included_wrong: 0 })) }
     }
     return view
   }
