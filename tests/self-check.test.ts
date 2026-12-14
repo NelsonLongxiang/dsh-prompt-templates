@@ -122,6 +122,40 @@ test('#100 waiting suppresses automatic self-check once until external input or 
   }finally{await h.dispose()}
 })
 
+test('#100 the human message that opened the turn cannot wake a wait registered during it', async () => {
+  const h = await harness()
+  try {
+    h.humanTurn()
+    h.wake('user')
+    await h.stop(1)
+    assert.ok((await h.preStep(2)).messages.some(message => message.source?.present === true))
+
+    const result = await h.call('selfcheck_conclude', {
+      conclusion: 'waiting', wake: 'a2a receipt', deadline: '2099-01-01T00:00:00Z',
+    })
+    assert.equal(result.ok, true)
+    await h.stop(2)
+    const store = new TemplateStore(h.dbPath)
+    try {
+      assert.equal(store.selfChecks.waiting('sess-1')?.suppressed, true)
+    } finally {
+      store.close()
+    }
+
+    h.a2aTurn()
+    h.wake('goal')
+    await h.stop(3)
+    assert.equal(h.steered.length, 0)
+    assert.equal(h.read().filter(row => row.kind === 'injected').length, 1)
+
+    h.wake('a2a')
+    await h.stop(4)
+    assert.equal(h.steered.filter(message => message.source?.kind === 'prompt-template-selfcheck').length, 1)
+  } finally {
+    await h.dispose()
+  }
+})
+
 test('#100 unknown run_code bodies remain business actions; only proven maintenance-only wrappers are excluded',async()=>{
   const h=await harness()
   try{

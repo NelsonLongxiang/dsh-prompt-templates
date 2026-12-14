@@ -320,7 +320,8 @@ export function registerSelfCheck(ctx: Context, store: () => TemplateStore, enab
       const waiting = log().waiting(sessionId)
       const present = ownerPresent(agents, agent)
       if (waiting) {
-        if (present || (waiting.deadline_at !== null && Date.now() >= waiting.deadline_at)) { log().clearWaiting(sessionId); s.actions++ }
+        // New input clears the wait in session/event. The message opening this turn may predate registration.
+        if (waiting.deadline_at !== null && Date.now() >= waiting.deadline_at) { log().clearWaiting(sessionId); s.actions++ }
         else { log().suppressWaiting(sessionId); return }
       }
       if (s.injectedTurn === turn) {
