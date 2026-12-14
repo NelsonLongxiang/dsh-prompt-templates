@@ -214,6 +214,39 @@ test('system preview reads only own contribution without changing templates or c
   })
 })
 
+for (const enabled of [false, true]) {
+  test(`run_code guidance renders with system selection ${enabled ? 'on and empty' : 'off'}`, async () => {
+    await withHost({ systemPrompt: { enabled } }, { server: 'none' }, async handle => {
+      const sections = new Map<string, string>()
+      const variables = new Map<string, (context: unknown) => string>()
+      handle.ctx.provide('systemPrompt', {
+        section: (section: { name: string; text: string }) => {
+          sections.set(section.name, section.text)
+          return () => { sections.delete(section.name) }
+        },
+        variable: (name: string, render: (context: unknown) => string) => {
+          variables.set(name, render)
+          return () => { variables.delete(name) }
+        },
+      })
+      await new Promise(resolve => setImmediate(resolve))
+      const context = { scope: { session: { header: { id: 'a' } } } }
+      assert.equal(sections.has('prompt-templates:system'), enabled)
+      const selected = variables.get('prompt_templates')?.(context) ?? ''
+      assert.equal(selected, '')
+      const rendered = [...sections.values()].map(text => text.replace('{{prompt_templates}}', selected)).filter(Boolean).join('\n\n')
+      assert.match(rendered, /常规调用省略 `sandbox_permissions` 和 `justification`/)
+      assert.match(rendered, /确实需要提权时，成对传入这两个字段，并在 `justification` 写一句非空的理由/)
+      assert.match(rendered, /参数校验拒绝时，先读报错，删掉点名的字段，按上述规则修正参数后再发/)
+      assert.match(rendered, /宿主拒绝访问或提权时，停下并说明报错/)
+      assert.equal(rendered.match(/run_code 调用/g)?.length, 1)
+      await handle.dispose()
+      assert.equal(sections.size, 0)
+      assert.equal(variables.size, 0)
+    })
+  })
+}
+
 test('workshop sync defaults off; GET is read-only and POST cannot trigger it',async()=>{
   await withHost({}, {when:'before'}, async h=>{
     assert.equal(existsSync(h.dbPath),false)

@@ -138,28 +138,6 @@ test('provider defaults off, isolates sessions, refreshes same-second writes and
   assert.match(provider('a'),/new immediately/);assert.doesNotMatch(provider('a'),/only a/)
 })
 
-test('renders built-in run_code guidance once in the active system prompt and its preview', t => {
-  const store = memory(t)
-  let enabled = false
-  const provider = createSystemPromptProvider(() => store, () => ({ ...DEFAULT_SYSTEM_PROMPT, enabled }))
-  const row = store.create({ name: 'owner guidance', content: 'owner text' })
-  store.update(row.id, { system_prompt: true, confirm_global: true })
-  const own = store.create({ name: 'session guidance', content: 'session text', scope: 'session', session_id: 'a' })
-  store.update(own.id, { system_prompt: true })
-  assert.equal(provider('a'), '')
-
-  enabled = true
-  const text = provider('a')
-  assert.match(text, /常规调用省略 `sandbox_permissions` 和 `justification`/)
-  assert.match(text, /确实需要提权时，成对传入这两个字段，并在 `justification` 写一句非空的理由/)
-  assert.match(text, /参数校验拒绝时，先读报错，删掉点名的字段，按上述规则修正参数后再发/)
-  assert.match(text, /宿主拒绝访问或提权时，停下并说明报错/)
-  assert.equal(text.match(/run_code 调用/g)?.length, 1)
-  assert.match(text, /【session guidance】/)
-  assert.ok(text.indexOf('run_code 调用') < text.indexOf('【owner guidance】'))
-  assert.equal(provider.preview('a').text, text)
-})
-
 test('another database connection invalidates cached templates and outcome changes', () => {
   const path=join(createTestDirectory('system-cache-'),'db.sqlite3')
   const first=new TemplateStore(path), second=new TemplateStore(path)
