@@ -134,6 +134,7 @@ export const Config: s<Config> = s.object({
   deliveryScoreContext: s.object({
     enabled: s.boolean().default(false),
     limit: s.natural().min(1).max(DELIVERY_SCORE_LIMIT_MAX).default(DELIVERY_SCORE_LIMIT),
+    includeSafeReasons: s.boolean().default(false),
   }).default({}),
   selfCheck: s.object({ enabled: s.boolean().default(true) }).default({}),
   lessons: s.object({

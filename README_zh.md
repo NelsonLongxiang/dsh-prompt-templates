@@ -60,6 +60,8 @@ dsh plugin --profile web add @nelsonlongxiang/dsh-prompt-templates
 
 在插件配置中设置 `deliveryScoreContext.enabled: true` 后，当前会话最近的已评分交付会随已受理的输入追加到上下文。`deliveryScoreContext.limit` 默认 3 件，可设为 1–5 件。整段最多 600 字，达到上限时可能少于设定条数。插件使用宿主可选的 `a2aDeliverables.forSession` 读面，跳过派单卡所在批次和会话日志中已有的同版摘要。关闭开关后停止追加。
 
+评分摘要默认只显示分数。设置 `deliveryScoreContext.includeSafeReasons: true` 后，理由全文与以下任一短语完全一致时才会显示：`验收证据充分`、`缺少验证记录`、`交付内容不完整`、`交付符合要求`、`已如实报告未达标`。理由不匹配时只显示分数。
+
 ## Atelier 演化自评估（0.15.0 起）
 
 默认按会话补充 `工坊·演化自评估`，每100用户轮次调用 Agent Atelier 指引；已有同名模板、编辑、关闭和删除不被覆盖。仅提醒，不执行迁移或授予权限。可用 `evolutionAssessmentEnabled: false` 停用。首次历史边界不追补、升级/退出/回滚详见 [演化自评估合同](docs/evolution-default.md)。
