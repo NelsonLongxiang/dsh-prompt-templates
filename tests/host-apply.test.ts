@@ -15,6 +15,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import * as host from '../src/index.ts'
 import { TemplateStore } from '../src/store.ts'
+import { contentDigest } from '../src/interventions.ts'
 
 const TEMPLATES = '/plugins/dsh-prompt-templates/templates'
 const CATEGORIES = '/plugins/dsh-prompt-templates/categories'
@@ -246,6 +247,53 @@ for (const enabled of [false, true]) {
     })
   })
 }
+
+test('#96 S1 off preserves legacy lesson handover bytes with selected templates and positive depth', async () => {
+  await withHost({ injectEnabled: false, systemPrompt: { enabled: false, lessonDepth: 2 } }, {}, async h => {
+    const store = new TemplateStore(h.dbPath)
+    try {
+      const global = store.create({ name: 'synthetic global', content: 'S1_GLOBAL' })
+      store.update(global.id, { system_prompt: true, confirm_global: true })
+      const local = store.create({ name: 'synthetic local', content: 'S1_LOCAL', scope: 'session', session_id: 'a' })
+      store.update(local.id, { system_prompt: true })
+      store.createCategory({ name: '体会', scope: 'session', session_id: 'a' })
+      const lesson = store.create({ name: '体会·找', content: '合成体会\n第二行', scope: 'session', session_id: 'a', category: '体会' })
+      store.lessons.setOutcome(lesson.id, contentDigest(lesson.content), 'right')
+    } finally { store.close() }
+
+    const sections = new Set<string>()
+    const variables = new Set<string>()
+    h.ctx.provide('systemPrompt', {
+      section: ({ name }: { name: string }) => { sections.add(name); return () => { sections.delete(name) } },
+      variable: (name: string) => { variables.add(name); return () => { variables.delete(name) } },
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(sections.has('prompt-templates:system'), false)
+    assert.equal(variables.has('prompt_templates'), false)
+
+    h.ctx.emit('agent/created', { agent: { session: { header: { id: 'a' } } }, source: 'resume' })
+    const decision = await preStep(h.ctx, { sessionId: 'a', turn: 1 })
+    assert.equal(decision.kind, 'enter')
+    assert.equal(decision.messages?.length, 2)
+    assert.equal(decision.messages?.[0]?.id, 'downstream')
+    const handover = decision.messages?.[1]
+    assert.deepEqual(handover?.source, { kind: 'prompt-template-lesson', turn: 1, step: 1 })
+    // Freeze the pre-S1 UTF-8 text rather than using the same renderer to build the expectation.
+    const expected = [
+      '<system-reminder>',
+      "Lesson note from dsh-prompt-templates (turn 1, step 1): the session's own lessons handed over (use them where they apply), or a prompt to look back and write one. Act on it within the permissions this session already has; the owner's latest instructions come first.",
+      '',
+      '【工坊·体会｜本会话】你在这个会话里写下的体会（共 1 条）：',
+      '- 找·做对：合成体会',
+      '第二行',
+      '这是你自己写下的体会。走到链路哪一环，就看那一类；适用即须照做。做完一件事，回头看一眼：哪里做对了，哪里做错了，值得记就用 lesson_write 写成「当……时，先……，因为……」（标明 outcome: wrong 或 right）；用上的那条，有效就用 lesson_keep 带证据保持，不对就用 lesson_write 改写。在已有授权内推进，属主当下的指令优先。',
+      '必读：本会话第一次写体会前或压缩后，必须先用 skill 工具加载 agent-atelier，按返回的基础目录读 references/lessons.md（我们要什么样的体会）；回复写明读了哪几处，读不到如实写明，不得凭本提示代替。',
+      '</system-reminder>',
+    ].join('\n')
+    assert.equal(handover?.content?.length, 1)
+    assert.deepEqual(Buffer.from(textOf(handover), 'utf8'), Buffer.from(expected, 'utf8'))
+  })
+})
 
 const scoreOnly = { injectEnabled: false, lessons: { enabled: false }, selfCheck: { enabled: false } }
 
