@@ -24,12 +24,9 @@ const FOOTER = '理由是复盘材料，权限以当前授权为准。交付正�
 
 interface ScoreRow {
   readonly id: string
-  readonly label: string
   readonly score: number
   readonly reason: string
   readonly scoredAt: string
-  readonly scorer: string
-  readonly rework: number | null
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -43,17 +40,11 @@ function identifier(value: unknown): value is string {
 function scoreRow(value: unknown, sessionId: string): ScoreRow | undefined {
   const row = record(value)
   if (!row || row.memberSession !== sessionId || row.disposition === 'skip') return
-  const { deliverableId, displayId, ownerScore, scoredAt, ownerReason, scoredBy, rework } = row
+  const { deliverableId, ownerScore, scoredAt, ownerReason } = row
   if (!identifier(deliverableId) || typeof ownerScore !== 'number' || !Number.isInteger(ownerScore) || ownerScore < 1 || ownerScore > 5) return
   if (typeof scoredAt !== 'string' || !Number.isFinite(Date.parse(scoredAt))) return
-  const scorer = typeof scoredBy === 'string' && scoredBy.startsWith('delegate:') ? '委托评分'
-    : scoredBy === 'browser-owner' ? '浏览器评分' : '来源未知'
   const reason = typeof ownerReason === 'string' ? ownerReason.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim() : ''
-  return {
-    id: deliverableId, label: identifier(displayId) ? displayId : deliverableId, score: ownerScore,
-    reason, scoredAt, scorer,
-    rework: typeof rework === 'number' && Number.isSafeInteger(rework) && rework >= 0 ? rework : null,
-  }
+  return { id: deliverableId, score: ownerScore, reason, scoredAt }
 }
 
 function summary(value: unknown, sessionId: string, limit: number): { text: string, version: string } | undefined {
@@ -71,8 +62,7 @@ function summary(value: unknown, sessionId: string, limit: number): { text: stri
     const excerpt = [...row.reason].slice(0, 121)
     const reason = excerpt.length > 120 ? excerpt.slice(0, 120).join('') + '…' : excerpt.join('')
     const quoted = JSON.stringify(reason.replaceAll('<', '＜').replaceAll('>', '＞'))
-    const meta = row.rework === null ? row.scorer : row.scorer + '，返工 ' + row.rework + ' 次'
-    const line = '- ' + row.label + ' · ' + row.score + '/5（' + meta + '） · 理由 ' + quoted
+    const line = '- ' + row.score + '/5 · 理由 ' + quoted
     if ([...lines, line, FOOTER].join('\n').length > MAX_CHARS) break
     lines.push(line)
     shown.set(row.id, row.scoredAt)

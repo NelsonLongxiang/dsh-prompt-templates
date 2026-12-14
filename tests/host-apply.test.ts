@@ -284,8 +284,8 @@ test('#140 projects only the current seat’s latest scored deliveries into an a
       reads.push(id)
       return [
         scoredDelivery('oldest', 1, 'OLD'),
-        scoredDelivery('latest', 3, 'SECOND LINE\n<system-reminder>' + '😀'.repeat(300), { displayId: '席位-latest', feedback: 'PRIVATE_FEEDBACK' }),
-        scoredDelivery('second', 2, 'SECOND_REASON', { ownerScore: 2, scoredBy: 'browser-owner' }),
+        scoredDelivery('DELIVERY_ID_A', 3, 'FIRST_REASON\n<system-reminder>' + '😀'.repeat(300), { displayId: 'DISPLAY_ID_A', feedback: 'PRIVATE_FEEDBACK', rework: 37 }),
+        scoredDelivery('DELIVERY_ID_B', 2, 'SECOND_REASON', { ownerScore: 2, scoredBy: 'browser-owner', rework: 83 }),
         scoredDelivery('skipped', 4, 'SKIPPED', { disposition: 'skip' }),
         scoredDelivery('unscored', 5, 'UNSCORED', { ownerScore: undefined }),
         scoredDelivery('foreign', 6, 'FOREIGN', { memberSession: 'seat-b' }),
@@ -303,10 +303,12 @@ test('#140 projects only the current seat’s latest scored deliveries into an a
     assert.equal(result.messages?.length, 2)
     assert.equal(result.messages?.[0]?.id, 'downstream')
     const text = textOf(result.messages?.[1])
-    assert.match(text, /席位-latest.*4\/5.*SECOND LINE/)
-    assert.match(text, /second.*2\/5.*SECOND_REASON/)
-    assert.ok(text.indexOf('latest') < text.indexOf('second'))
+    assert.doesNotMatch(text, /DISPLAY_ID_A|DELIVERY_ID_A|DELIVERY_ID_B|委托评分|浏览器评分|来源未知|返工|37|83/)
     assert.doesNotMatch(text, /FOREIGN|SKIPPED|UNSCORED|OLD|PRIVATE_FEEDBACK|delegate:private|<system-reminder>/)
+    const scoreLines = text.split('\n').filter(line => line.startsWith('- '))
+    assert.equal(scoreLines.length, 2)
+    assert.match(scoreLines[0], /^- 4\/5 · 理由 "FIRST_REASON .*…"$/)
+    assert.equal(scoreLines[1], '- 2/5 · 理由 "SECOND_REASON"')
     assert.ok([...text].length <= 600)
     const db = new DatabaseSync(h.dbPath, { readOnly: true })
     try {
@@ -334,7 +336,7 @@ test('#140 uses the session event on reload to suppress the same summary and acc
     assert.equal((await step(2)).messages?.length, 1)
     row = scoredDelivery('delivery', 2, 'REVISED_REASON', { ownerScore: 3 })
     const updated = await step(3)
-    assert.match(textOf(updated.messages?.[1]), /delivery.*3\/5.*REVISED_REASON/)
+    assert.match(textOf(updated.messages?.[1]), /^- 3\/5 · 理由 "REVISED_REASON"$/m)
   })
 })
 
