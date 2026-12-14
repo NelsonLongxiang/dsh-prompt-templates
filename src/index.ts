@@ -53,6 +53,7 @@ import { DEFAULT_INJECT_MAX_EVERY, SCHEMA_VERSION, ConfirmGlobalError, TemplateR
 import { INTERVENTION_SOURCES, MANUAL_METHODS, contentDigest, type InterventionSource, type ManualMethod } from './interventions.ts'
 import { registerCast, type PromptTemplatesService } from './cast.ts'
 import { registerEvidenceReady } from './evidence-ready.ts'
+import { DELIVERY_SCORE_LIMIT, DELIVERY_SCORE_LIMIT_MAX, registerDeliveryScoreContext, type DeliveryScoreContextConfig } from './delivery-score-context.ts'
 import { registerSelfCheck } from './self-check.ts'
 import { registerWorkshopSync } from './workshop-sync-host.ts'
 import { DEFAULT_WORKSHOP_SYNC, type WorkshopSyncConfig } from './workshop-sync.ts'
@@ -93,6 +94,8 @@ export interface Config {
   }
   /** Observer phase 2: other plugins may cast a card into a session (only a recognized caller); off by default. */
   readonly cast?: { readonly enabled?: boolean }
+  /** Recent delivery scores in the rated session's context. Off by default. */
+  readonly deliveryScoreContext?: DeliveryScoreContextConfig
   /** Observer phase 2: the wrap-up self-check and its two tools; on by default (owner decision 2026-11-21), `enabled: false` turns it off. */
   readonly selfCheck?: { readonly enabled?: boolean }
   /** 体会 (docs/spec-lesson-inject.md): digest prompts, lesson_write and situational recall; on by default (owner decision 2026-11-21), `enabled: false` turns it off. */
@@ -127,6 +130,10 @@ export const Config: s<Config> = s.object({
     ignoreTools: s.array(s.string()).default([]),
   }).default({}),
   cast: s.object({ enabled: s.boolean().default(false) }).default({}),
+  deliveryScoreContext: s.object({
+    enabled: s.boolean().default(false),
+    limit: s.natural().min(1).max(DELIVERY_SCORE_LIMIT_MAX).default(DELIVERY_SCORE_LIMIT),
+  }).default({}),
   selfCheck: s.object({ enabled: s.boolean().default(true) }).default({}),
   lessons: s.object({
     enabled: s.boolean().default(DEFAULT_LESSONS_CONFIG.enabled),
@@ -250,6 +257,7 @@ export function apply(ctx: Context, config: Config): void {
   const workshop = registerWorkshopSync(ctx, client, workshopConfig)
   registerLessons(ctx, client, () => lessonsConfig, () => systemReady() && systemConfig().lessonDepth > 0)
   registerEventInject(ctx, eventInjectConfig, () => client().events, () => client().interventions)
+  registerDeliveryScoreContext(ctx, config.deliveryScoreContext)
   // #81: evidence-ready reminders at the next actionable step; off with casting (cast.enabled).
   registerEvidenceReady(ctx, () => client().evidence, () => config.cast?.enabled === true, () => client().interventions)
 

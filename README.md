@@ -56,6 +56,10 @@ Each template (global or session-scoped) carries its own **switch + interval N**
 - Config persists in the plugin's SQLite database (database schema v11 as of 0.18.0, including evolution enrollment; the gate is `SCHEMA_VERSION` in `src/store.ts`); `injectEnabled: false` in the patch config silences **scheduled injection only** — event reminders (below) have their own independent master switch `eventInject.enabled`
 - Each template picks a delivery mode: **silent** (default, model context only) or **visible in chat** (rendered as a normal user message with a ⚙️ scheduled-injection header)
 
+## Delivery score context (off by default)
+
+Set `deliveryScoreContext.enabled: true` in the plugin configuration to append a brief of the current session’s recent scored deliveries to an admitted input batch. `deliveryScoreContext.limit` defaults to 3 and accepts 1–5. The 600-character budget can reduce the number shown. The plugin uses the host’s optional `a2aDeliverables.forSession` reader. It skips assignment cards and unchanged summaries already in the session log. Turning the switch off stops new score messages.
+
 ## Atelier evolution checkpoint (since 0.15.0)
 
 A session-scoped `工坊·演化自评估` template is provisioned once by default and scheduled every 100 user turns. Existing same-name global/session templates and user edits, disabling and deletion are preserved. This is a reminder, not migration execution or authorization. Set `evolutionAssessmentEnabled: false` to opt out. See [the lifecycle, counting and rollback contract](docs/evolution-default.md).

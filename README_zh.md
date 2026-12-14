@@ -56,6 +56,10 @@ dsh plugin --profile web add @nelsonlongxiang/dsh-prompt-templates
 - 配置持久化在插件 SQLite 库（0.18.0 起数据库 schema v11，含演化模板登记；以 `src/store.ts` 的 `SCHEMA_VERSION` 为准）；patch 配置里的 `injectEnabled: false` 只关**定时注入**——事件提醒（见下）有独立总开关 `eventInject.enabled`，互不控制
 - 每条模板可选交付模式：**静默**（默认，只进模型上下文）或**对话流可见**（以普通用户消息渲染，带 ⚙️ 定时注入标记）
 
+## 交付评分上下文（默认关闭）
+
+在插件配置中设置 `deliveryScoreContext.enabled: true` 后，当前会话最近的已评分交付会随已受理的输入追加到上下文。`deliveryScoreContext.limit` 默认 3 件，可设为 1–5 件。整段最多 600 字，达到上限时可能少于设定条数。插件使用宿主可选的 `a2aDeliverables.forSession` 读面，跳过派单卡所在批次和会话日志中已有的同版摘要。关闭开关后停止追加。
+
 ## Atelier 演化自评估（0.15.0 起）
 
 默认按会话补充 `工坊·演化自评估`，每100用户轮次调用 Agent Atelier 指引；已有同名模板、编辑、关闭和删除不被覆盖。仅提醒，不执行迁移或授予权限。可用 `evolutionAssessmentEnabled: false` 停用。首次历史边界不追补、升级/退出/回滚详见 [演化自评估合同](docs/evolution-default.md)。
