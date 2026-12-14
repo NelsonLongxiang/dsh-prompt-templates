@@ -31,6 +31,11 @@ export interface SystemPromptPreview {
   /** Same UTF-16 code-unit count used by the actual renderer's budget. */
   readonly chars: number
   readonly budget_applied: boolean
+  readonly budget_details?: {
+    readonly lessons: readonly { readonly type: string; readonly removed: number }[]
+    /** Minimum budget that fits the untrimmed contribution at this capture, when within the allowed range. */
+    readonly suggested_max_chars?: number
+  }
   readonly templates: number
   readonly lessons: readonly SystemLessonSummary[]
   readonly error_code?: 'store-uninitialized' | 'read-failed' | 'service-unavailable'

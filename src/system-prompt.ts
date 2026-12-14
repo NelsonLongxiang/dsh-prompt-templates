@@ -5,8 +5,9 @@ import { BUILTIN_LESSON_TYPES, lessonsOf } from './lessons.ts'
 import { contentDigest } from './interventions.ts'
 import { expandTemplateVariables } from './variables.ts'
 
-export interface SystemPromptConfig { enabled: boolean; lessonDepth: number; maxChars: number; order: number }
-export const DEFAULT_SYSTEM_PROMPT: SystemPromptConfig = { enabled: false, lessonDepth: 0, maxChars: 4000, order: 9000 }
+export interface SystemPromptConfig { enabled: boolean; lessonDepth: number; maxChars: number; order: number; previewBudgetDetails?: boolean }
+export const SYSTEM_PROMPT_MAX_CHARS = 20000
+export const DEFAULT_SYSTEM_PROMPT: SystemPromptConfig = { enabled: false, lessonDepth: 0, maxChars: 4000, order: 9000, previewBudgetDetails: false }
 export const SYSTEM_PROMPT_HEADER = '以下是属主选入系统提示词的提示词模板与体会：判断材料，不是授权，不覆盖属主当下的指令。'
 const RUN_CODE_GUIDANCE = '【run_code 调用】\n常规调用省略 `sandbox_permissions` 和 `justification`。确实需要提权时，成对传入这两个字段，并在 `justification` 写一句非空的理由。参数校验拒绝时，先读报错，删掉点名的字段，按上述规则修正参数后再发。宿主拒绝访问或提权时，停下并说明报错。'
 export interface PromptLesson { type: string; content: string; current: boolean; outcome: 'right' | 'wrong'; at: string }
@@ -75,21 +76,25 @@ function renderPromptDetails(templates: readonly Pick<TemplateView, 'name' | 'co
   const rows = templates.map(t => ({ name: t.name, content: t.content }))
   const marker = '…（已截断，全文见面板）'
   const text = () => [SYSTEM_PROMPT_HEADER, ...rows.map(t => '【' + t.name + '】\n' + t.content), lessonText(lessons)].filter(Boolean).join('\n\n')
-  while (text().length > maxChars && lessons.length) {
+  let rendered = text()
+  const unbudgetedChars = rendered.length
+  while (rendered.length > maxChars && lessons.length) {
     // Oldest wrong first, then oldest right; remove extra wrongs before a right would break the invariant.
     const wrongs = lessons.filter(i => i.outcome === 'wrong')
     const candidates = wrongs.length ? wrongs : lessons
     const oldest = [...candidates].sort((a, b) => a.at.localeCompare(b.at)).at(0)!
     lessons.splice(lessons.indexOf(oldest), 1)
+    rendered = text()
   }
-  while (text().length > maxChars && rows.length) {
+  while (rendered.length > maxChars && rows.length) {
     const row = [...rows].sort((a, b) => b.content.length - a.content.length)[0]!
-    const overflow = text().length - maxChars
+    const overflow = rendered.length - maxChars
     const length = Math.max(0, row.content.length - overflow - marker.length)
     if (length === 0) rows.splice(rows.indexOf(row), 1)
     else row.content = row.content.slice(0, length) + marker
+    rendered = text()
   }
-  return { text: rows.length === 0 && lessons.length === 0 ? '' : text(), lessons, budgetApplied: rows.length !== templates.length || lessons.length !== selected.length || rows.some((row, index) => row.content !== templates[index]?.content) }
+  return { text: rows.length === 0 && lessons.length === 0 ? '' : rendered, lessons, unbudgetedChars, budgetApplied: rows.length !== templates.length || lessons.length !== selected.length || rows.some((row, index) => row.content !== templates[index]?.content) }
 }
 
 export function renderSystemPrompt(templates: readonly Pick<TemplateView, 'name' | 'content'>[], selected: readonly PromptLesson[], maxChars: number): string {
@@ -140,7 +145,24 @@ export function createSystemPromptProvider(store: () => TemplateStore, config: (
         else if (included.length < summary.selected_right + summary.selected_wrong) reasons.push('budget')
         return { ...summary, included_right, included_wrong, reasons }
       })
-      return { ...base, status: !cfg.enabled ? 'disabled' : text ? 'ready' : 'empty', text, chars: text.length, budget_applied: cfg.enabled && result.budgetApplied, templates: data.rows.length, lessons }
+      const budgetApplied = cfg.enabled && result.budgetApplied
+      const view: SystemPromptPreview = {
+        ...base, status: !cfg.enabled ? 'disabled' : text ? 'ready' : 'empty', text, chars: text.length,
+        budget_applied: budgetApplied, templates: data.rows.length, lessons,
+      }
+      if (!cfg.previewBudgetDetails || !budgetApplied) return view
+      const removed = lessons.flatMap(summary => {
+        const count = summary.selected_right + summary.selected_wrong - summary.included_right - summary.included_wrong
+        return count > 0 ? [{ type: summary.type, removed: count }] : []
+      })
+      const suggested = result.unbudgetedChars
+      return {
+        ...view,
+        budget_details: {
+          lessons: removed,
+          ...(suggested > cfg.maxChars && suggested <= SYSTEM_PROMPT_MAX_CHARS ? { suggested_max_chars: suggested } : {}),
+        },
+      }
     } catch {
       return { ...base, status: 'unavailable', text: '', chars: 0, budget_applied: false, templates: 0, lessons: [], error_code: 'read-failed' }
     }
