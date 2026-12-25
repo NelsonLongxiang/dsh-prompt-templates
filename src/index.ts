@@ -59,7 +59,7 @@ import { registerWorkshopSync } from './workshop-sync-host.ts'
 import { DEFAULT_WORKSHOP_SYNC, type WorkshopSyncConfig } from './workshop-sync.ts'
 import { BUILTIN_LESSON_TYPES, DEFAULT_LESSONS_CONFIG, LESSON_SUMMARY_RECENT_MAX, attachVerdict, decideLessonType, lessonChurn, lessonSummaryOf, lessonsOf, listGraduationHolds, openCardRound, pinLesson, registerLessons, reviewGraduationHit, type LessonsConfig } from './lessons.ts'
 import { replayPoints } from './points.ts'
-import { browserOwnerProof, hasOwnerDelegateHeader, ownerDelegateProof } from './owner-proof.ts'
+import { browserOwnerProof, hasOwnerDelegateHeader, ownerDelegateProof, type OwnerHost } from './owner-proof.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -277,6 +277,19 @@ export function apply(ctx: Context, config: Config): void {
     },
   })
 
+  let ownerHost: OwnerHost | undefined
+  // DSH 0.3.0: `connection.admit` reads `connection.authentication` through the caller's context, and each browser
+  // login gets its own Peer registered in `deviceHub`. Pre-0.3.0 hosts lack `connection.authentication`, so this
+  // never runs there and `requireBrowserOwner` falls back to `ctx.get('connection')` as before.
+  ctx.inject(['connection', 'connection.authentication'] as never, signIn => {
+    const devices = (): { lookup(peer: object): unknown } | undefined => signIn.get('deviceHub' as never)
+    ownerHost = {
+      connection: signIn.get('connection'),
+      signedIn: peer => devices()?.lookup(peer) != null,
+    }
+    return () => { ownerHost = undefined }
+  })
+
   let routesRegistered = false
   const registerRoutes = (): void => {
     if (routesRegistered) return
@@ -293,7 +306,7 @@ export function apply(ctx: Context, config: Config): void {
           const agents = registry?.list?.()
           return agents ? { running: agents.filter(a => a.status === 'running').length, live: agents.length } : { running: null, live: null }
         } catch { return { running: null, live: null } }
-      }, previewSystem, workshop.status, () => { try { return ctx.get('connection') } catch { return undefined } }, () => { try { return (ctx.get as (name: string) => unknown)('a2aOwnerDelegate') } catch { return undefined } }) },
+      }, previewSystem, workshop.status, () => { try { return ctx.get('connection') } catch { return undefined } }, () => { try { return (ctx.get as (name: string) => unknown)('a2aOwnerDelegate') } catch { return undefined } }, () => ownerHost) },
     }), 'prompt-templates: api routes')
   }
   registerRoutes()
@@ -311,10 +324,14 @@ export function apply(ctx: Context, config: Config): void {
  * service then admits the unchanged request; only its browser-owner Peer passes, never an API Peer. A missing,
  * older or failing service fails closed (503): there is no unauthenticated fallback.
  */
-function requireBrowserOwner(req: { headers: Record<string, string | string[] | undefined> }, connection: () => unknown): { ok: true; peer: { id: string } } | { ok: false; status: 401 | 403 | 503; code: 'owner-proof' | 'owner-auth-unavailable'; error: string } {
+function requireBrowserOwner(
+  req: { headers: Record<string, string | string[] | undefined> },
+  connection: () => unknown,
+  ownerHost: () => OwnerHost | undefined = () => undefined,
+): { ok: true; peer: { id: string } } | { ok: false; status: 401 | 403 | 503; code: 'owner-proof' | 'owner-auth-unavailable'; error: string } {
   const site = req.headers['sec-fetch-site']
   if (site !== 'same-origin' && site !== 'none') return { ok: false, status: 403, code: 'owner-proof', error: '此请求不是同源发起，未执行操作。' }
-  try { return browserOwnerProof(connection(), req) } catch { return { ok: false, status: 503, code: 'owner-auth-unavailable', error: '当前 DSH 的浏览器主人鉴权服务不可用，未执行操作；请升级或恢复宿主鉴权服务后重试。' } }
+  try { return browserOwnerProof(connection(), req, ownerHost()) } catch { return { ok: false, status: 503, code: 'owner-auth-unavailable', error: '当前 DSH 的浏览器主人鉴权服务不可用，未执行操作；请升级或恢复宿主鉴权服务后重试。' } }
 }
 
 /** Dispatch one API request against the template store. */
@@ -332,6 +349,7 @@ async function handle(
   workshopStatus?: ReturnType<typeof registerWorkshopSync>['status'],
   connection: () => unknown = () => undefined,
   ownerDelegate: () => unknown = () => undefined,
+  ownerHost: () => OwnerHost | undefined = () => undefined,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://x')
   const segments = url.pathname.split('/').filter(part => part !== '')
@@ -460,7 +478,7 @@ async function handle(
           const proof = ownerDelegateProof(ownerDelegate(), { method, url: req.url, headers }, { action: 'lesson.read', sessionId: rawSession })
           if (!proof.ok) return json(res, proof.status, errorBody(proof.code, proof.error))
         } else {
-          const proof = requireBrowserOwner({ headers }, connection)
+          const proof = requireBrowserOwner({ headers }, connection, ownerHost)
           if (!proof.ok) return json(res, proof.status, errorBody(proof.code, proof.error))
         }
         return json(res, 200, { schema: SCHEMA_VERSION, ...lessonSummaryOf(client(), rawSession, limit === undefined ? undefined : { limit }) })
@@ -476,7 +494,7 @@ async function handle(
       }
       // B3b (§5.16) + §5.17 permission face: the owner attaches an external verdict, and with it a point event.
       // Gate first (conditions 1, 2, 7): same-origin, then the host's browser owner; any failure writes nothing.
-      const proof = requireBrowserOwner(req, connection)
+      const proof = requireBrowserOwner(req, connection, ownerHost)
       if (!proof.ok) return json(res, proof.status, errorBody(proof.code, proof.error))
       if (lessonId !== undefined && rest.length === 2 && rest[1] === 'graduation-holds') {
         const id = decodeURIComponent(lessonId)
