@@ -5,9 +5,10 @@
  *
  * Reuses the host's own mechanism, the way dsh-open-a2a-net does (superagent/host/owner-proof.ts): the
  * Host Connection service already authenticated the very request — its admit checks the browser login and
- * the Host/Origin fence. Only its browser-owner Peer counts; an API Peer is authenticated too, and is
- * still not the person at the browser. The Connection is typed structurally so this plugin takes no new
- * dependency on the host package; a missing, older or failing service fails closed (503), never open.
+ * the Host/Origin fence. Only its browser-owner Peer counts, never an API Peer: the single browserPeer on
+ * DSH 0.2.2, or a Peer known to the host's device directory since DSH 0.3.0. The Connection is typed
+ * structurally so this plugin takes no new dependency on the host package; a missing, older or failing
+ * service fails closed (503), never open.
  */
 import type { IncomingMessage } from 'node:http'
 
@@ -15,6 +16,14 @@ import type { IncomingMessage } from 'node:http'
 export interface BrowserOwnerConnection {
   readonly browserPeer: { readonly id: string }
   admit(request: Pick<IncomingMessage, 'headers'>): { readonly peer: { readonly id: string } } | { readonly rejection: 401 | 403 }
+}
+
+/** The host's sign-in since DSH 0.3.0. */
+export interface OwnerHost {
+  /** Host Connection obtained from a context that injected `connection.authentication`; `admit` throws otherwise on 0.3.0. */
+  readonly connection: unknown
+  /** Whether the host's device directory knows this Peer (each browser login has its own Peer on 0.3.0; API clients do not). */
+  readonly signedIn: (peer: object) => boolean
 }
 
 export type OwnerProof = { readonly ok: true; readonly peer: { readonly id: string } } | {
@@ -31,22 +40,31 @@ const unavailable = (): OwnerProof => ({ ok: false, status: 503, code: 'owner-au
  * authority, trust proxy headers on its word, or accept an API operator for being authenticated.
  * @param connection - the Host Connection service, or whatever ctx.get returned.
  * @param request - the inbound request; only its headers are read.
+ * @param ownerHost - DSH 0.3.0 sign-in host handle, or undefined on DSH 0.2.2.
  */
-export function browserOwnerProof(connection: unknown, request: Pick<IncomingMessage, 'headers'>): OwnerProof {
+export function browserOwnerProof(
+  connection: unknown,
+  request: Pick<IncomingMessage, 'headers'>,
+  ownerHost?: OwnerHost,
+): OwnerProof {
   try {
-    if (connection === null || typeof connection !== 'object') return unavailable()
-    const host = connection as BrowserOwnerConnection
+    const found = ownerHost?.connection ?? connection
+    if (found === null || typeof found !== 'object') return unavailable()
+    const host = found as BrowserOwnerConnection
     if (typeof host.admit !== 'function' || typeof host.browserPeer?.id !== 'string' || host.browserPeer.id === '') return unavailable()
     const admission = host.admit(request)
     if (admission === null || typeof admission !== 'object') return unavailable()
     if ('rejection' in admission) {
-      if (admission.rejection !== 401 && admission.rejection !== 403) return unavailable()
-      return { ok: false, status: admission.rejection, code: 'owner-proof', error: admission.rejection === 401
+      const rejection = admission.rejection
+      if (rejection !== 401 && rejection !== 403) return unavailable()
+      return { ok: false, status: rejection, code: 'owner-proof', error: rejection === 401
         ? '此请求没有有效的 DSH 浏览器登录，请在当前访问地址重新登录后重试。'
         : '此请求未通过 DSH 的 Host/Origin 来源校验，未执行操作。' }
     }
     if (typeof admission.peer?.id !== 'string' || admission.peer.id === '') return unavailable()
-    if (admission.peer.id !== host.browserPeer.id) return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' }
+    if (admission.peer.id !== host.browserPeer.id && ownerHost?.signedIn(admission.peer) !== true) {
+      return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' }
+    }
     return { ok: true, peer: { id: admission.peer.id } }
   } catch {
     // A disposed provider must not authorize the write, and its error may carry request details.
